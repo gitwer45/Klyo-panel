@@ -1,13 +1,20 @@
 import type {
   AdminOverviewStats,
   AndroidAppPolicy,
+  AuditLogEntry,
   ClientBootstrapResponse,
   DeviceBinding,
   NodeProbeReport,
+  PanelSettings,
+  PanelUser,
   PartnerApiKey,
   PartnerWalletTransaction,
+  SshAuthMethod,
+  SshConfig,
+  SshTransportMode,
   TunnelProfile,
   TunnelSession,
+  UserRole,
   VpnCode,
   VpnPlan,
   VpsNode,
@@ -29,6 +36,22 @@ export interface AndroidKitFile {
   content: string;
 }
 
+export interface SshFingerprintProbeReport {
+  reachable: boolean;
+  proxyReachable?: boolean;
+  banner: string;
+  keyType: string;
+  sha256Fingerprint: string;
+  md5Fingerprint: string;
+  latencyMs: number;
+  diagnostic: string;
+  checkedAt: string;
+}
+
+export type LoginResponse =
+  | { token: string; user?: PanelUser; requires2fa?: false }
+  | { requires2fa: true; challengeToken: string; username: string };
+
 async function requestJson<T>(
   url: string,
   options: RequestInit = {},
@@ -49,25 +72,218 @@ async function requestJson<T>(
   return data as T;
 }
 
+async function downloadAuthenticatedBlob(url: string, token: string, defaultFilename: string) {
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Erreur téléchargement (${res.status})`);
+  }
+  const disposition = res.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename="?([^"]+)"?/i);
+  const filename = match?.[1] || defaultFilename;
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
+}
+
 export const panelApi = {
   getAuthStatus: () =>
     requestJson<{ needsClaim: boolean; envOverrideActive: boolean }>('/api/admin/auth/status'),
 
-  claimAdmin: (password: string) =>
-    requestJson<{ token: string }>('/api/admin/auth/claim', {
+  claimAdmin: (password: string, username?: string) =>
+    requestJson<{ token: string; user?: PanelUser }>('/api/admin/auth/claim', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, username }),
     }),
 
-  loginAdmin: (password: string) =>
-    requestJson<{ token: string }>('/api/admin/auth/login', {
+  loginAdmin: (password: string, username?: string, totpCode?: string) =>
+    requestJson<LoginResponse>('/api/admin/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, username, totpCode }),
     }),
+
+  verifyLogin2fa: (challengeToken: string, totpCode: string) =>
+    requestJson<{ token: string; user?: PanelUser }>('/api/admin/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ challengeToken, totpCode }),
+    }),
+
+  getMe: (token: string) =>
+    requestJson<{ user: PanelUser }>('/api/admin/auth/me', {}, token),
+
+  setup2fa: (token: string) =>
+    requestJson<{ secret: string; otpAuthUri: string; qrDataUrl: string; setupToken: string }>(
+      '/api/admin/auth/2fa/setup',
+      { method: 'POST' },
+      token
+    ),
+
+  confirm2fa: (token: string, setupToken: string, totpCode: string) =>
+    requestJson<{ user: PanelUser }>(
+      '/api/admin/auth/2fa/confirm',
+      { method: 'POST', body: JSON.stringify({ setupToken, totpCode }) },
+      token
+    ),
+
+  disable2fa: (token: string, password: string) =>
+    requestJson<{ user: PanelUser }>(
+      '/api/admin/auth/2fa/disable',
+      { method: 'POST', body: JSON.stringify({ password }) },
+      token
+    ),
 
   getOverview: (token: string) =>
     requestJson<AdminOverviewStats>('/api/admin/overview', {}, token),
 
+  // --- Team & Audit ---
+  getUsers: (token: string) =>
+    requestJson<{ users: PanelUser[] }>('/api/admin/users', {}, token),
+
+  createUser: (
+    token: string,
+    payload: {
+      username: string;
+      displayName: string;
+      password: string;
+      role: UserRole;
+      creditBalanceXaf: number;
+    }
+  ) =>
+    requestJson<{ user: PanelUser }>(
+      '/api/admin/users',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  updateUser: (
+    token: string,
+    id: string,
+    payload: Partial<{
+      displayName: string;
+      role: UserRole;
+      active: boolean;
+      password: string;
+    }>
+  ) =>
+    requestJson<{ user: PanelUser }>(
+      `/api/admin/users/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      token
+    ),
+
+  adjustUserCredits: (token: string, id: string, amountXaf: number) =>
+    requestJson<{ user: PanelUser }>(
+      `/api/admin/users/${id}/credits`,
+      { method: 'POST', body: JSON.stringify({ amountXaf }) },
+      token
+    ),
+
+  deleteUser: (token: string, id: string) =>
+    requestJson<{ deleted: boolean }>(`/api/admin/users/${id}`, { method: 'DELETE' }, token),
+
+  getAuditLogs: (token: string) =>
+    requestJson<{ logs: AuditLogEntry[] }>('/api/admin/audit', {}, token),
+
+  // --- SSH Configurations (fields + single) ---
+  getSshConfigs: (token: string) =>
+    requestJson<{ configs: SshConfig[] }>('/api/admin/ssh-configs', {}, token),
+
+  createSshConfig: (
+    token: string,
+    payload: {
+      name: string;
+      transport: SshTransportMode;
+      active: boolean;
+      notes: string;
+      fields: {
+        host: string;
+        port: number;
+        authMethods: SshAuthMethod[];
+        username: string;
+        password: string;
+        proxyHost: string;
+        proxyPort: number;
+        httpMethod: string;
+        payloadTemplate: string;
+        sniHost: string;
+        hostKeyFingerprintSha256: string;
+        hostKeyFingerprintMd5: string;
+        dnsServers: string[];
+        udpgwPort?: number | null;
+      };
+    }
+  ) =>
+    requestJson<{ config: SshConfig }>(
+      '/api/admin/ssh-configs',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  updateSshConfig: (
+    token: string,
+    id: string,
+    payload: Partial<{
+      name: string;
+      transport: SshTransportMode;
+      active: boolean;
+      notes: string;
+      fields: Partial<{
+        host: string;
+        port: number;
+        authMethods: SshAuthMethod[];
+        username: string;
+        password: string;
+        proxyHost: string;
+        proxyPort: number;
+        httpMethod: string;
+        payloadTemplate: string;
+        sniHost: string;
+        hostKeyFingerprintSha256: string;
+        hostKeyFingerprintMd5: string;
+        dnsServers: string[];
+        udpgwPort: number | null;
+      }>;
+    }>
+  ) =>
+    requestJson<{ config: SshConfig }>(
+      `/api/admin/ssh-configs/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      token
+    ),
+
+  duplicateSshConfig: (token: string, id: string) =>
+    requestJson<{ config: SshConfig }>(
+      `/api/admin/ssh-configs/${id}/duplicate`,
+      { method: 'POST' },
+      token
+    ),
+
+  toggleSshConfig: (token: string, id: string, active: boolean) =>
+    requestJson<{ config: SshConfig }>(
+      `/api/admin/ssh-configs/${id}/toggle`,
+      { method: 'POST', body: JSON.stringify({ active }) },
+      token
+    ),
+
+  probeSshFingerprint: (token: string, id: string) =>
+    requestJson<{ config: SshConfig; report: SshFingerprintProbeReport }>(
+      `/api/admin/ssh-configs/${id}/probe-fingerprint`,
+      { method: 'POST' },
+      token
+    ),
+
+  deleteSshConfig: (token: string, id: string) =>
+    requestJson<{ deleted: boolean }>(`/api/admin/ssh-configs/${id}`, { method: 'DELETE' }, token),
+
+  // --- VPS Nodes ---
   getNodes: (token: string) =>
     requestJson<{ nodes: VpsNode[] }>('/api/admin/nodes', {}, token),
 
@@ -127,6 +343,7 @@ export const panelApi = {
       token
     ),
 
+  // --- Payloads ---
   getProfiles: (token: string) =>
     requestJson<{ profiles: TunnelProfile[] }>('/api/admin/profiles', {}, token),
 
@@ -176,6 +393,7 @@ export const panelApi = {
   deleteProfile: (token: string, id: string) =>
     requestJson<{ deleted: boolean }>(`/api/admin/profiles/${id}`, { method: 'DELETE' }, token),
 
+  // --- Plans & Codes ---
   getPlans: (token: string) =>
     requestJson<{ plans: VpnPlan[] }>('/api/admin/plans', {}, token),
 
@@ -220,10 +438,10 @@ export const panelApi = {
   getCodes: (token: string) =>
     requestJson<{ codes: EnrichedVpnCode[] }>('/api/admin/codes', {}, token),
 
-  generateCodes: (token: string, planId: string, quantity: number) =>
-    requestJson<{ created: VpnCode[] }>(
+  generateCodes: (token: string, planId: string, quantity: number, sshConfigId?: string | null) =>
+    requestJson<{ created: VpnCode[]; resellerCreditBalanceXaf?: number }>(
       '/api/admin/codes',
-      { method: 'POST', body: JSON.stringify({ planId, quantity }) },
+      { method: 'POST', body: JSON.stringify({ planId, quantity, sshConfigId }) },
       token
     ),
 
@@ -260,6 +478,7 @@ export const panelApi = {
       token
     ),
 
+  // --- Partners ---
   getPartners: (token: string) =>
     requestJson<{
       partners: PartnerApiKey[];
@@ -331,6 +550,30 @@ export const panelApi = {
       token
     ),
 
+  // --- Settings, Backup & Android Export ---
+  getSettings: (token: string) =>
+    requestJson<{ settings: PanelSettings; encryptionKeyConfiguredFromEnv?: boolean }>(
+      '/api/admin/settings',
+      {},
+      token
+    ),
+
+  updateSettings: (
+    token: string,
+    payload: Partial<PanelSettings> & { telegramBotToken?: string }
+  ) =>
+    requestJson<{ settings: PanelSettings }>(
+      '/api/admin/settings',
+      { method: 'PUT', body: JSON.stringify(payload) },
+      token
+    ),
+
+  testTelegram: (token: string) =>
+    requestJson<{ sent: boolean }>('/api/admin/settings/test-telegram', { method: 'POST' }, token),
+
+  downloadSqliteBackup: (token: string) =>
+    downloadAuthenticatedBlob('/api/admin/backup/sqlite', token, 'klyo-panel-backup.db'),
+
   getAppPolicy: (token: string) =>
     requestJson<{ policy: AndroidAppPolicy }>('/api/admin/app-policy', {}, token),
 
@@ -343,16 +586,25 @@ export const panelApi = {
 
   getAndroidKit: (token: string) =>
     requestJson<{ files: AndroidKitFile[] }>('/api/admin/android-kit', {}, token),
+
+  downloadAndroidZip: (token: string, apiUrl?: string) => {
+    const qs = apiUrl ? `?apiUrl=${encodeURIComponent(apiUrl)}` : '';
+    return downloadAuthenticatedBlob(
+      `/api/admin/android-kit/export.zip${qs}`,
+      token,
+      'klyo-android-app.zip'
+    );
+  },
 };
 
 export const clientApi = {
   bootstrap: (code: string, deviceId: string, deviceModel: string) =>
-    requestJson<ClientBootstrapResponse>('/api/client/bootstrap', {
+    requestJson<ClientBootstrapResponse>('/api/v1/client/activate', {
       method: 'POST',
       body: JSON.stringify({ code, device_id: deviceId, device_model: deviceModel, app_version: '1.4.0' }),
     }),
 
-  connect: (sessionToken: string, nodeId: string, profileId: string) =>
+  connect: (sessionToken: string, nodeId: string, profileId: string, sshConfigId?: string) =>
     requestJson<{
       tunnelId: string;
       handshake: {
@@ -363,9 +615,14 @@ export const clientApi = {
         sshCipher: string;
         tunInterface: string;
       };
-    }>('/api/client/session/connect', {
+    }>('/api/v1/client/session/start', {
       method: 'POST',
-      body: JSON.stringify({ session_token: sessionToken, node_id: nodeId, profile_id: profileId }),
+      body: JSON.stringify({
+        session_token: sessionToken,
+        node_id: nodeId,
+        profile_id: profileId,
+        ssh_config_id: sshConfigId,
+      }),
     }),
 
   heartbeat: (sessionToken: string, tunnelId: string, bytesUp: number, bytesDown: number) =>
@@ -375,7 +632,7 @@ export const clientApi = {
       remainingBytes: number | null;
       remainingSeconds: number | null;
       reason?: string;
-    }>('/api/client/session/heartbeat', {
+    }>('/api/v1/client/heartbeat', {
       method: 'POST',
       body: JSON.stringify({
         session_token: sessionToken,
@@ -386,7 +643,7 @@ export const clientApi = {
     }),
 
   disconnect: (sessionToken: string, tunnelId: string) =>
-    requestJson<{ disconnected: boolean }>('/api/client/session/disconnect', {
+    requestJson<{ disconnected: boolean }>('/api/v1/client/disconnect', {
       method: 'POST',
       body: JSON.stringify({ session_token: sessionToken, tunnel_id: tunnelId }),
     }),

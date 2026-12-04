@@ -9,6 +9,7 @@ import {
   Shield,
   ArrowDownUp,
   Save,
+  Download,
 } from 'lucide-react';
 import type { AndroidAppPolicy, ClientBootstrapResponse } from '../shared/types';
 import { formatBytes, formatRemainingTime } from '../shared/vpnCore';
@@ -59,6 +60,9 @@ export function AndroidKitView({
   const [copiedFile, setCopiedFile] = useState(false);
   const [policy, setPolicy] = useState<AndroidAppPolicy | null>(null);
   const [policySaved, setPolicySaved] = useState(false);
+  const [exportApiUrl, setExportApiUrl] = useState('');
+  const [exportingZip, setExportingZip] = useState(false);
+  const [exportMsg, setExportMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const heartbeatTimerRef = useRef<number | null>(null);
   const clockTimerRef = useRef<number | null>(null);
@@ -77,6 +81,10 @@ export function AndroidKitView({
       if (res.files[0]) setActiveFilePath(res.files[0].path);
     });
     panelApi.getAppPolicy(adminToken).then((res) => setPolicy(res.policy));
+    panelApi
+      .getSettings(adminToken)
+      .then((res) => setExportApiUrl(res.settings.publicApiUrl))
+      .catch(() => undefined);
   }, [adminToken]);
 
   useEffect(() => {
@@ -171,6 +179,26 @@ export function AndroidKitView({
     await panelApi.updateAppPolicy(adminToken, policy);
     setPolicySaved(true);
     setTimeout(() => setPolicySaved(false), 2000);
+  }
+
+  async function handleDownloadAndroidZip() {
+    if (!adminToken) return;
+    setExportingZip(true);
+    setExportMsg(null);
+    try {
+      await panelApi.downloadAndroidZip(adminToken, exportApiUrl.trim() || undefined);
+      setExportMsg({
+        type: 'ok',
+        text: 'Archive Gradle autonome (com.klyo.vpn) téléchargée sans secrets privés.',
+      });
+    } catch (err) {
+      setExportMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Échec export ZIP Android.',
+      });
+    } finally {
+      setExportingZip(false);
+    }
   }
 
   const activeKitFile = kitFiles.find((f) => f.path === activeFilePath) || kitFiles[0];
@@ -448,7 +476,7 @@ export function AndroidKitView({
                     value={deviceId}
                     disabled={connected}
                     onChange={(e) => setDeviceId(e.target.value)}
-                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-xs font-mono"
                   />
                 </div>
                 <div>
@@ -460,7 +488,7 @@ export function AndroidKitView({
                     value={deviceModel}
                     disabled={connected}
                     onChange={(e) => setDeviceModel(e.target.value)}
-                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-xs"
                   />
                 </div>
               </div>
@@ -525,6 +553,58 @@ export function AndroidKitView({
         </div>
       ) : (
         <div className="space-y-6">
+          {/* Autonomous Gradle ZIP Export */}
+          <section className="bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Export projet Android Studio autonome (com.klyo.vpn)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Pinning clé hôte SHA-256/MD5, auth keyboard-interactive, protection fuites IPv6 et cycle /api/v1/client/*.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleDownloadAndroidZip}
+                disabled={exportingZip}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{exportingZip ? 'Génération ZIP...' : 'Télécharger le projet Android (.zip)'}</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+              <div>
+                <label htmlFor="android-export-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  URL API HTTPS injectée dans gradle.properties
+                </label>
+                <input
+                  id="android-export-url"
+                  value={exportApiUrl}
+                  onChange={(e) => setExportApiUrl(e.target.value)}
+                  placeholder="https://panel.klyo-vpn.example"
+                  className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-xs font-mono"
+                />
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Note UDPGW : le relais UDP complet requiert un service badvpn-udpgw actif sur le serveur SSH externe.
+              </p>
+            </div>
+            {exportMsg && (
+              <p
+                role={exportMsg.type === 'err' ? 'alert' : 'status'}
+                className={`text-xs font-medium ${
+                  exportMsg.type === 'ok'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-red-700 dark:text-red-400'
+                }`}
+              >
+                {exportMsg.text}
+              </p>
+            )}
+          </section>
+
           {/* App Update Policy */}
           {policy && (
             <section className="bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
@@ -544,36 +624,36 @@ export function AndroidKitView({
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
-                  <label htmlFor="pol-min" className="block text-xs font-medium mb-1">
+                  <label htmlFor="pol-min" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Version minimale requise
                   </label>
                   <input
                     id="pol-min"
                     value={policy.minSupportedVersion}
                     onChange={(e) => setPolicy({ ...policy, minSupportedVersion: e.target.value })}
-                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-xs font-mono"
                   />
                 </div>
                 <div>
-                  <label htmlFor="pol-latest" className="block text-xs font-medium mb-1">
+                  <label htmlFor="pol-latest" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Dernière version publiée
                   </label>
                   <input
                     id="pol-latest"
                     value={policy.latestVersion}
                     onChange={(e) => setPolicy({ ...policy, latestVersion: e.target.value })}
-                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-xs font-mono"
                   />
                 </div>
                 <div>
-                  <label htmlFor="pol-url" className="block text-xs font-medium mb-1">
+                  <label htmlFor="pol-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     URL téléchargement APK
                   </label>
                   <input
                     id="pol-url"
                     value={policy.apkDownloadUrl}
                     onChange={(e) => setPolicy({ ...policy, apkDownloadUrl: e.target.value })}
-                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-xs font-mono"
                   />
                 </div>
               </div>

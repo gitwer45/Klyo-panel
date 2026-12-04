@@ -3,21 +3,43 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AndroidAppPolicy,
+  AuditLogEntry,
   DeviceBinding,
+  PanelSettings,
+  PanelUser,
   PartnerApiKey,
   PartnerWalletTransaction,
+  SshAuthMethod,
+  SshConfig,
+  SshTransportMode,
   TunnelProfile,
   TunnelSession,
+  UserRole,
   VpnCode,
   VpnPlan,
   VpsNode,
   WebhookDeliveryLog,
 } from '../src/shared/types';
-import { generateSecureSecret, sha256Hex } from './cryptoUtils';
+import { encryptSecret, generateSecureSecret, sha256Hex } from './cryptoUtils';
 
 export interface StoredPartnerRecord extends PartnerApiKey {
   apiKeyHash: string;
   webhookSecret: string;
+}
+
+export interface StoredPanelUser extends PanelUser {
+  passwordHash: string;
+  totpSecretEncrypted: string | null;
+}
+
+export interface StoredSshConfig extends Omit<SshConfig, 'fields'> {
+  fields: Omit<SshConfig['fields'], 'passwordMasked'> & {
+    passwordEncrypted: string;
+  };
+}
+
+export interface StoredPanelSettings extends PanelSettings {
+  telegramBotTokenEncrypted: string;
 }
 
 export interface PendingVpsAccountSync {
@@ -28,6 +50,10 @@ export interface PendingVpsAccountSync {
 
 export interface PanelDatabase {
   adminCredentialHash: string | null;
+  users: StoredPanelUser[];
+  sshConfigs: StoredSshConfig[];
+  auditLogs: AuditLogEntry[];
+  settings: StoredPanelSettings;
   nodes: VpsNode[];
   profiles: TunnelProfile[];
   plans: VpnPlan[];
@@ -46,9 +72,44 @@ const DEFAULT_DATA_DIR = path.resolve(process.cwd(), '.data');
 const DEFAULT_SQLITE_FILE = path.join(DEFAULT_DATA_DIR, 'klyo-panel.db');
 const LEGACY_JSON_FILE = path.join(DEFAULT_DATA_DIR, 'klyo-panel.json');
 
+export function isEncryptionKeyConfiguredFromEnv(): boolean {
+  return Boolean(process.env.PANEL_ENCRYPTION_KEY?.trim() || process.env.SESSION_SECRET?.trim());
+}
+
+let inMemoryFallbackKey: string | null = null;
+
+export function getMasterEncryptionSecret(): string {
+  const envSecret =
+    process.env.PANEL_ENCRYPTION_KEY?.trim() || process.env.SESSION_SECRET?.trim();
+  if (envSecret) {
+    return envSecret;
+  }
+  const dbDir =
+    currentDbFilePath && currentDbFilePath !== ':memory:'
+      ? path.dirname(currentDbFilePath)
+      : DEFAULT_DATA_DIR;
+  const keyFile = path.join(dbDir, '.klyo-master.key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const existing = fs.readFileSync(keyFile, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    fs.mkdirSync(dbDir, { recursive: true });
+    const generated = generateSecureSecret('klyo_mk', 32);
+    fs.writeFileSync(keyFile, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    if (!inMemoryFallbackKey) {
+      inMemoryFallbackKey = generateSecureSecret('klyo_mem', 32);
+    }
+    return inMemoryFallbackKey;
+  }
+}
+
 function createSeedDatabase(): PanelDatabase {
   const now = Date.now();
   const iso = (offsetMs = 0) => new Date(now + offsetMs).toISOString();
+  const encKey = getMasterEncryptionSecret();
 
   const node1Id = 'node_cm_douala_01';
   const node2Id = 'node_fr_paris_02';
@@ -64,6 +125,82 @@ function createSeedDatabase(): PanelDatabase {
 
   return {
     adminCredentialHash: null,
+    users: [],
+    sshConfigs: [
+      {
+        id: 'sshcfg_direct_cm_01',
+        name: 'SSH Direct · Serveur Externe Douala',
+        assignmentMode: 'single',
+        transport: 'DIRECT_TARGET',
+        active: false,
+        notes:
+          'Configuration SSH Direct externe (sans protocole VPN sur le VPS panel). Renseignez votre hôte et lancez la sonde SHA-256/MD5 avant activation.',
+        fields: {
+          host: 'ssh-direct.exemple-externe.net',
+          port: 22,
+          authMethods: ['password', 'keyboard-interactive'],
+          username: 'klyo_client',
+          passwordEncrypted: encryptSecret('RemplacerParMotDePasseSsh', encKey),
+          proxyHost: '',
+          proxyPort: 80,
+          httpMethod: 'GET',
+          payloadTemplate: '',
+          sniHost: '',
+          hostKeyFingerprintSha256: '',
+          hostKeyFingerprintMd5: '',
+          fingerprintVerified: false,
+          dnsServers: ['1.1.1.1', '8.8.8.8'],
+          udpgwPort: null,
+        },
+        lastProbeStatus: 'untested',
+        lastProbeDiagnostic: 'Empreinte SSH non vérifiée. Exécutez « Sondage empreinte SSH » avant activation.',
+        lastProbedAt: null,
+        createdAt: iso(-5 * 86400_000),
+        updatedAt: iso(-5 * 86400_000),
+      },
+      {
+        id: 'sshcfg_proxy_orange_80',
+        name: 'HTTP Proxy Payload · Orange 80 Externe',
+        assignmentMode: 'single',
+        transport: 'HTTP_PROXY',
+        active: false,
+        notes: 'Tunnel SSH encapsulé via HTTP Proxy + Payload [crlf] sur serveur relais externe.',
+        fields: {
+          host: 'cm1.klyo-edge.net',
+          port: 22,
+          authMethods: ['password', 'keyboard-interactive'],
+          username: 'klyo_relay',
+          passwordEncrypted: encryptSecret('RemplacerParSecretRelay', encKey),
+          proxyHost: 'cm1.klyo-edge.net',
+          proxyPort: 80,
+          httpMethod: 'GET',
+          payloadTemplate:
+            'GET / HTTP/1.1[crlf]Host: {sni}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]',
+          sniHost: 'm.orange.cm',
+          hostKeyFingerprintSha256: '',
+          hostKeyFingerprintMd5: '',
+          fingerprintVerified: false,
+          dnsServers: ['1.1.1.1', '9.9.9.9'],
+        },
+        lastProbeStatus: 'untested',
+        lastProbeDiagnostic: 'En attente de sonde empreinte SSH réelle sur le serveur cible.',
+        lastProbedAt: null,
+        createdAt: iso(-3 * 86400_000),
+        updatedAt: iso(-3 * 86400_000),
+      },
+    ],
+    auditLogs: [],
+    settings: {
+      publicApiUrl: process.env.PUBLIC_PANEL_URL?.trim() || 'https://panel.klyo-vpn.example',
+      telegramChatId: process.env.TELEGRAM_CHAT_ID?.trim() || '',
+      telegramBotConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+      telegramBotTokenEncrypted: process.env.TELEGRAM_BOT_TOKEN?.trim()
+        ? encryptSecret(process.env.TELEGRAM_BOT_TOKEN.trim(), encKey)
+        : '',
+      telegramAlertOnCodeCreate: false,
+      telegramAlertOnSecurity: true,
+      telegramAlertOnNodeDown: true,
+    },
     nodes: [
       {
         id: node1Id,
@@ -462,7 +599,135 @@ function ensureSchema(db: DatabaseSync): void {
       note TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS panel_users (
+      id TEXT PRIMARY KEY,
+      username TEXT UNIQUE NOT NULL,
+      display_name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      totp_secret_enc TEXT,
+      totp_enabled INTEGER NOT NULL DEFAULT 0,
+      credit_balance_xaf INTEGER NOT NULL DEFAULT 0,
+      active INTEGER NOT NULL DEFAULT 1,
+      last_login_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ssh_configs (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      assignment_mode TEXT NOT NULL DEFAULT 'single',
+      transport TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 0,
+      fields_json TEXT NOT NULL,
+      last_probe_status TEXT NOT NULL,
+      last_probe_diagnostic TEXT NOT NULL,
+      last_probed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id TEXT PRIMARY KEY,
+      actor_user_id TEXT NOT NULL,
+      actor_username TEXT NOT NULL,
+      actor_role TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      ip_address TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at DESC);
+    CREATE TABLE IF NOT EXISTS panel_settings (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
+}
+
+function syncRelationalTables(sql: DatabaseSync, db: PanelDatabase): void {
+  const now = new Date().toISOString();
+
+  const upsertUser = sql.prepare(`
+    INSERT INTO panel_users (id, username, display_name, role, password_hash, totp_secret_enc, totp_enabled, credit_balance_xaf, active, last_login_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      username = excluded.username,
+      display_name = excluded.display_name,
+      role = excluded.role,
+      password_hash = excluded.password_hash,
+      totp_secret_enc = excluded.totp_secret_enc,
+      totp_enabled = excluded.totp_enabled,
+      credit_balance_xaf = excluded.credit_balance_xaf,
+      active = excluded.active,
+      last_login_at = excluded.last_login_at
+  `);
+  for (const u of db.users) {
+    upsertUser.run(
+      u.id,
+      u.username,
+      u.displayName,
+      u.role,
+      u.passwordHash,
+      u.totpSecretEncrypted,
+      u.totpEnabled ? 1 : 0,
+      u.creditBalanceXaf,
+      u.active ? 1 : 0,
+      u.lastLoginAt,
+      u.createdAt
+    );
+  }
+  if (db.users.length > 0) {
+    const placeholders = db.users.map(() => '?').join(',');
+    sql.prepare(`DELETE FROM panel_users WHERE id NOT IN (${placeholders})`).run(
+      ...db.users.map((u) => u.id)
+    );
+  }
+
+  const upsertCfg = sql.prepare(`
+    INSERT INTO ssh_configs (id, name, assignment_mode, transport, active, fields_json, last_probe_status, last_probe_diagnostic, last_probed_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      assignment_mode = excluded.assignment_mode,
+      transport = excluded.transport,
+      active = excluded.active,
+      fields_json = excluded.fields_json,
+      last_probe_status = excluded.last_probe_status,
+      last_probe_diagnostic = excluded.last_probe_diagnostic,
+      last_probed_at = excluded.last_probed_at,
+      updated_at = excluded.updated_at
+  `);
+  for (const cfg of db.sshConfigs) {
+    upsertCfg.run(
+      cfg.id,
+      cfg.name,
+      cfg.assignmentMode,
+      cfg.transport,
+      cfg.active ? 1 : 0,
+      JSON.stringify(cfg.fields),
+      cfg.lastProbeStatus,
+      cfg.lastProbeDiagnostic,
+      cfg.lastProbedAt,
+      cfg.createdAt,
+      cfg.updatedAt
+    );
+  }
+  if (db.sshConfigs.length === 0) {
+    sql.exec('DELETE FROM ssh_configs');
+  } else {
+    const placeholders = db.sshConfigs.map(() => '?').join(',');
+    sql.prepare(`DELETE FROM ssh_configs WHERE id NOT IN (${placeholders})`).run(
+      ...db.sshConfigs.map((c) => c.id)
+    );
+  }
+
+  sql.prepare(`
+    INSERT INTO panel_settings (key, value_json, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+  `).run('main', JSON.stringify(db.settings), now);
 }
 
 export function initStore(dbFilePath: string = DEFAULT_SQLITE_FILE): void {
@@ -476,11 +741,42 @@ export function initStore(dbFilePath: string = DEFAULT_SQLITE_FILE): void {
   cachedDb = null;
 }
 
-function getSqlite(): DatabaseSync {
-  if (!sqliteDb) {
-    initStore(currentDbFilePath);
+export function getCurrentDbPath(): string {
+  return currentDbFilePath;
+}
+
+function hydrateWithMigrations(parsed: Partial<PanelDatabase>): PanelDatabase {
+  const seed = createSeedDatabase();
+  const merged: PanelDatabase = {
+    ...seed,
+    ...parsed,
+    users: Array.isArray(parsed.users) ? parsed.users : [],
+    sshConfigs: Array.isArray(parsed.sshConfigs) ? parsed.sshConfigs : seed.sshConfigs,
+    auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+    settings: parsed.settings ? { ...seed.settings, ...parsed.settings } : seed.settings,
+    partnerTransactions: parsed.partnerTransactions ?? seed.partnerTransactions,
+    pendingAccountSync: parsed.pendingAccountSync ?? [],
+    pendingRevokeUsernames: parsed.pendingRevokeUsernames ?? [],
+  };
+
+  // Non-destructive migration: if legacy adminCredentialHash exists without an owner user, create owner record
+  if (merged.adminCredentialHash && !merged.users.some((u) => u.role === 'owner')) {
+    merged.users.unshift({
+      id: 'user_owner_primary',
+      username: 'owner',
+      displayName: 'Propriétaire Principal',
+      role: 'owner',
+      passwordHash: merged.adminCredentialHash,
+      totpSecretEncrypted: null,
+      totpEnabled: false,
+      creditBalanceXaf: 0,
+      active: true,
+      lastLoginAt: null,
+      createdAt: new Date().toISOString(),
+    });
   }
-  return sqliteDb!;
+
+  return merged;
 }
 
 export function getDb(): PanelDatabase {
@@ -493,17 +789,10 @@ export function getDb(): PanelDatabase {
   if (row?.value_json) {
     try {
       const parsed = JSON.parse(row.value_json) as Partial<PanelDatabase>;
-      const seed = createSeedDatabase();
-      cachedDb = {
-        ...seed,
-        ...parsed,
-        partnerTransactions: parsed.partnerTransactions ?? seed.partnerTransactions,
-        pendingAccountSync: parsed.pendingAccountSync ?? [],
-        pendingRevokeUsernames: parsed.pendingRevokeUsernames ?? [],
-      };
+      cachedDb = hydrateWithMigrations(parsed);
       return cachedDb;
     } catch {
-      // fallback to legacy or seed
+      // fallback
     }
   }
 
@@ -511,14 +800,7 @@ export function getDb(): PanelDatabase {
   if (currentDbFilePath === DEFAULT_SQLITE_FILE && fs.existsSync(LEGACY_JSON_FILE)) {
     try {
       const legacy = JSON.parse(fs.readFileSync(LEGACY_JSON_FILE, 'utf8')) as Partial<PanelDatabase>;
-      const seed = createSeedDatabase();
-      cachedDb = {
-        ...seed,
-        ...legacy,
-        partnerTransactions: legacy.partnerTransactions ?? seed.partnerTransactions,
-        pendingAccountSync: legacy.pendingAccountSync ?? [],
-        pendingRevokeUsernames: legacy.pendingRevokeUsernames ?? [],
-      };
+      cachedDb = hydrateWithMigrations(legacy);
       saveDb();
       return cachedDb;
     } catch {
@@ -529,6 +811,13 @@ export function getDb(): PanelDatabase {
   cachedDb = createSeedDatabase();
   saveDb();
   return cachedDb;
+}
+
+function getSqlite(): DatabaseSync {
+  if (!sqliteDb) {
+    initStore(currentDbFilePath);
+  }
+  return sqliteDb!;
 }
 
 export function saveDb(): void {
@@ -543,6 +832,39 @@ export function saveDb(): void {
       updated_at = excluded.updated_at
   `);
   stmt.run('panel_state', JSON.stringify(cachedDb), now);
+  syncRelationalTables(sql, cachedDb);
+}
+
+export function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'createdAt'>): AuditLogEntry {
+  const db = getDb();
+  const record: AuditLogEntry = {
+    ...entry,
+    id: generateSecureSecret('aud', 6),
+    createdAt: new Date().toISOString(),
+  };
+  db.auditLogs.unshift(record);
+  if (db.auditLogs.length > 300) {
+    db.auditLogs.length = 300;
+  }
+  const sql = getSqlite();
+  sql.prepare(`
+    INSERT INTO audit_logs
+    (id, actor_user_id, actor_username, actor_role, action, target_type, target_id, summary, ip_address, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.actorUserId,
+    record.actorUsername,
+    record.actorRole,
+    record.action,
+    record.targetType,
+    record.targetId,
+    record.summary,
+    record.ipAddress,
+    record.createdAt
+  );
+  saveDb();
+  return record;
 }
 
 export function recordPartnerTransaction(tx: PartnerWalletTransaction): void {
@@ -570,10 +892,85 @@ export function recordPartnerTransaction(tx: PartnerWalletTransaction): void {
   saveDb();
 }
 
+export function createSqliteBackupFile(targetPath: string): void {
+  const sql = getSqlite();
+  const safePath = targetPath.replace(/'/g, "''");
+  sql.exec(`VACUUM INTO '${safePath}'`);
+}
+
+export function reapStaleSessions(nowMs: number = Date.now(), timeoutMs = 120_000): number {
+  const db = getDb();
+  let reaped = 0;
+  for (const sess of db.sessions) {
+    if (sess.status !== 'connected' || !sess.clientSessionUuid) continue;
+    const lastMs = new Date(sess.lastHeartbeatAt).getTime();
+    if (Number.isFinite(lastMs) && nowMs - lastMs > timeoutMs) {
+      sess.status = 'disconnected';
+      sess.closeReason = 'heartbeat_timeout';
+      sess.disconnectedAt = new Date(nowMs).toISOString();
+      const node = db.nodes.find((n) => n.id === sess.nodeId);
+      if (node && node.activeSessions > 0) node.activeSessions -= 1;
+      reaped += 1;
+    }
+  }
+  if (reaped > 0) {
+    saveDb();
+  }
+  return reaped;
+}
+
 export function closeStoreForTests(): void {
   if (sqliteDb) {
     sqliteDb.close();
     sqliteDb = null;
   }
   cachedDb = null;
+  inMemoryFallbackKey = null;
+}
+
+export function sanitizeUserForResponse(u: StoredPanelUser): PanelUser {
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.displayName,
+    role: u.role,
+    active: u.active,
+    totpEnabled: u.totpEnabled,
+    creditBalanceXaf: u.creditBalanceXaf,
+    lastLoginAt: u.lastLoginAt,
+    createdAt: u.createdAt,
+  };
+}
+
+export function sanitizeSshConfigForResponse(cfg: StoredSshConfig): SshConfig {
+  return {
+    id: cfg.id,
+    name: cfg.name,
+    assignmentMode: cfg.assignmentMode,
+    transport: cfg.transport as SshTransportMode,
+    active: cfg.active,
+    notes: cfg.notes,
+    fields: {
+      host: cfg.fields.host,
+      port: cfg.fields.port,
+      authMethods: cfg.fields.authMethods as SshAuthMethod[],
+      username: cfg.fields.username,
+      passwordMasked: cfg.fields.passwordEncrypted ? '••••••••••••' : '',
+      proxyHost: cfg.fields.proxyHost,
+      proxyPort: cfg.fields.proxyPort,
+      httpMethod: cfg.fields.httpMethod,
+      payloadTemplate: cfg.fields.payloadTemplate,
+      sniHost: cfg.fields.sniHost,
+      hostKeyFingerprintSha256: cfg.fields.hostKeyFingerprintSha256,
+      hostKeyFingerprintMd5: cfg.fields.hostKeyFingerprintMd5,
+      fingerprintVerified: cfg.fields.fingerprintVerified,
+      dnsServers: cfg.fields.dnsServers,
+      udpgwPort: cfg.fields.udpgwPort ?? null,
+    },
+    lastProbeStatus: cfg.lastProbeStatus,
+    lastProbeDiagnostic: cfg.lastProbeDiagnostic,
+    lastProbedAt: cfg.lastProbedAt,
+    createdAt: cfg.createdAt,
+    updatedAt: cfg.updatedAt,
+  };
 }

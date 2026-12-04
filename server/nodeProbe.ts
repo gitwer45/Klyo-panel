@@ -1,5 +1,6 @@
 import net from 'node:net';
 import tls from 'node:tls';
+import { resolveAndValidatePublicHost } from './sshProbe';
 
 export interface NodeProbeReport {
   nodeId: string;
@@ -11,21 +12,6 @@ export interface NodeProbeReport {
   status: 'online' | 'degraded' | 'offline';
   diagnostic: string;
   checkedAt: string;
-}
-
-function isBlockedInternalTarget(host: string): boolean {
-  const lower = host.trim().toLowerCase();
-  if (lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower === '0.0.0.0') {
-    return true;
-  }
-  if (lower.startsWith('169.254.') || lower.startsWith('10.') || lower.startsWith('192.168.')) {
-    return true;
-  }
-  if (lower.startsWith('172.')) {
-    const second = Number(lower.split('.')[1] || 0);
-    if (second >= 16 && second <= 31) return true;
-  }
-  return false;
 }
 
 function probeHttpWs80(host: string, port: number, sni: string, timeoutMs = 2200): Promise<{ ok: boolean; upgraded101: boolean; rttMs: number }> {
@@ -98,7 +84,8 @@ export async function probeVpsNode(params: {
   const target = params.ipAddress || params.host;
   const checkedAt = new Date().toISOString();
 
-  if (isBlockedInternalTarget(target) || isBlockedInternalTarget(params.host)) {
+  const resolvedTarget = await resolveAndValidatePublicHost(target);
+  if (!resolvedTarget.ok) {
     return {
       nodeId: params.id,
       targetHost: target,
@@ -107,14 +94,14 @@ export async function probeVpsNode(params: {
       tls443Ok: false,
       latencyMs: 0,
       status: 'offline',
-      diagnostic: 'Cible privée ou loopback bloquée par la politique réseau.',
+      diagnostic: resolvedTarget.reason,
       checkedAt,
     };
   }
 
   const [wsRes, tlsRes] = await Promise.all([
-    probeHttpWs80(target, params.httpPort, params.sniDomain),
-    probeTls443(target, params.tlsPort, params.sniDomain),
+    probeHttpWs80(resolvedTarget.resolvedIp, params.httpPort, params.sniDomain || params.host),
+    probeTls443(resolvedTarget.resolvedIp, params.tlsPort, params.sniDomain || params.host),
   ]);
 
   const samples: number[] = [];

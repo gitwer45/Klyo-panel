@@ -5,7 +5,6 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +21,7 @@ import com.klyo.vpn.tunnel.KlyoVpnService
 import com.klyo.vpn.tunnel.LiveTunnelStatus
 import com.klyo.vpn.tunnel.TunnelStateBus
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private val client = KlyoPanelClient()
@@ -35,9 +35,18 @@ class MainActivity : ComponentActivity() {
             pendingStartIntent = null
         }
 
+    private fun getOrCreateInstallationId(): String {
+        val prefs = getSharedPreferences("klyo_prefs", MODE_PRIVATE)
+        val existing = prefs.getString("installation_id", null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = UUID.randomUUID().toString()
+        prefs.edit().putString("installation_id", created).apply()
+        return created
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+        val installationId = getOrCreateInstallationId()
 
         setContent {
             MaterialTheme {
@@ -45,21 +54,54 @@ class MainActivity : ComponentActivity() {
                 KlyoClientScreen(
                     tunnelStatus = tunnelStatus,
                     onBootstrap = { code ->
-                        client.bootstrap(code, deviceId, "${Build.MANUFACTURER} ${Build.MODEL}")
+                        TunnelStateBus.publish(LiveTunnelStatus(state = LiveTunnelStatus.State.VALIDATING_TOKEN))
+                        runCatching {
+                            client.activate(code, installationId, "${Build.MANUFACTURER} ${Build.MODEL}")
+                        }.onFailure { err ->
+                            TunnelStateBus.publish(
+                                LiveTunnelStatus(
+                                    state = LiveTunnelStatus.State.ERROR,
+                                    errorMessage = err.message
+                                )
+                            )
+                        }.getOrThrow()
                     },
                     onConnect = { session, nodeIdx, profileIdx ->
-                        val node = session.nodes[nodeIdx]
-                        val profile = session.profiles[profileIdx]
+                        val assigned = session.assignedConfig
+                        val node = session.nodes.getOrNull(nodeIdx)
+                        val profile = session.profiles.getOrNull(profileIdx)
                         val svcIntent = Intent(this, KlyoVpnService::class.java).apply {
                             putExtra(KlyoVpnService.EXTRA_SESSION_TOKEN, session.sessionToken)
-                            putExtra(KlyoVpnService.EXTRA_USERNAME, session.tunnelUsername)
-                            putExtra(KlyoVpnService.EXTRA_SECRET, session.ephemeralToken)
-                            putExtra(KlyoVpnService.EXTRA_NODE_HOST, node.host)
-                            putExtra(KlyoVpnService.EXTRA_HTTP_PORT, node.httpPort)
-                            putExtra(KlyoVpnService.EXTRA_TLS_PORT, node.tlsPort)
-                            putExtra(KlyoVpnService.EXTRA_MODE, profile.mode)
-                            putExtra(KlyoVpnService.EXTRA_SNI, profile.sniHost)
-                            putExtra(KlyoVpnService.EXTRA_PAYLOAD, profile.payloadTemplate)
+                            if (assigned != null) {
+                                putExtra(KlyoVpnService.EXTRA_SSH_CONFIG_ID, assigned.id)
+                                putExtra(KlyoVpnService.EXTRA_USERNAME, assigned.username)
+                                putExtra(KlyoVpnService.EXTRA_SECRET, assigned.password)
+                                putExtra(KlyoVpnService.EXTRA_NODE_HOST, assigned.host)
+                                putExtra(KlyoVpnService.EXTRA_SSH_PORT, assigned.port)
+                                putExtra(KlyoVpnService.EXTRA_PROXY_HOST, assigned.proxyHost)
+                                putExtra(KlyoVpnService.EXTRA_HTTP_PORT, assigned.proxyPort)
+                                putExtra(KlyoVpnService.EXTRA_HTTP_METHOD, assigned.httpMethod)
+                                putExtra(KlyoVpnService.EXTRA_MODE, assigned.transport)
+                                putExtra(KlyoVpnService.EXTRA_SNI, assigned.sniHost)
+                                putExtra(KlyoVpnService.EXTRA_PAYLOAD, assigned.payloadTemplate)
+                                putExtra(KlyoVpnService.EXTRA_SHA256_FP, assigned.hostKeyFingerprintSha256)
+                                putExtra(KlyoVpnService.EXTRA_MD5_FP, assigned.hostKeyFingerprintMd5)
+                                putExtra(KlyoVpnService.EXTRA_UDPGW_PORT, assigned.udpgwPort ?: 0)
+                                putStringArrayListExtra(KlyoVpnService.EXTRA_DNS_LIST, ArrayList(assigned.dnsServers))
+                            } else if (node != null && profile != null) {
+                                putExtra(KlyoVpnService.EXTRA_NODE_ID, node.id)
+                                putExtra(KlyoVpnService.EXTRA_PROFILE_ID, profile.id)
+                                putExtra(KlyoVpnService.EXTRA_USERNAME, session.tunnelUsername)
+                                putExtra(KlyoVpnService.EXTRA_SECRET, session.ephemeralToken)
+                                putExtra(KlyoVpnService.EXTRA_NODE_HOST, node.host)
+                                putExtra(KlyoVpnService.EXTRA_HTTP_PORT, node.httpPort)
+                                putExtra(KlyoVpnService.EXTRA_TLS_PORT, node.tlsPort)
+                                putExtra(KlyoVpnService.EXTRA_MODE, profile.mode)
+                                putExtra(KlyoVpnService.EXTRA_SNI, profile.sniHost)
+                                putExtra(KlyoVpnService.EXTRA_PAYLOAD, profile.payloadTemplate)
+                                putExtra(KlyoVpnService.EXTRA_SHA256_FP, node.sshFingerprintSha256)
+                                putExtra(KlyoVpnService.EXTRA_MD5_FP, node.sshFingerprintMd5)
+                            }
                         }
                         val prepare = VpnService.prepare(this)
                         if (prepare != null) {
@@ -113,7 +155,28 @@ fun KlyoClientScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     val isConnected = tunnelStatus.state == LiveTunnelStatus.State.CONNECTED
-    val isConnecting = tunnelStatus.state == LiveTunnelStatus.State.CONNECTING
+    val isBusy = tunnelStatus.state in setOf(
+        LiveTunnelStatus.State.VALIDATING_TOKEN,
+        LiveTunnelStatus.State.FETCHING_CONFIGURATION,
+        LiveTunnelStatus.State.CONNECTING_PROXY,
+        LiveTunnelStatus.State.CONNECTING_SSH,
+        LiveTunnelStatus.State.ESTABLISHING_TUN,
+        LiveTunnelStatus.State.RECONNECTING,
+        LiveTunnelStatus.State.STOPPING
+    )
+
+    val stateLabel = when (tunnelStatus.state) {
+        LiveTunnelStatus.State.DISCONNECTED -> "Déconnecté"
+        LiveTunnelStatus.State.VALIDATING_TOKEN -> "Validation du code..."
+        LiveTunnelStatus.State.FETCHING_CONFIGURATION -> "Récupération config..."
+        LiveTunnelStatus.State.CONNECTING_PROXY -> "Connexion proxy HTTP..."
+        LiveTunnelStatus.State.CONNECTING_SSH -> "Handshake SSH sécurisé..."
+        LiveTunnelStatus.State.ESTABLISHING_TUN -> "Montage interface TUN..."
+        LiveTunnelStatus.State.CONNECTED -> "Tunnel connecté"
+        LiveTunnelStatus.State.RECONNECTING -> "Reconnexion en cours..."
+        LiveTunnelStatus.State.ERROR -> "Erreur tunnel"
+        LiveTunnelStatus.State.STOPPING -> "Arrêt du tunnel..."
+    }
 
     val updateRequired = session?.let { s ->
         s.appPolicy.forceUpdate && BuildConfig.VERSION_NAME != s.appPolicy.latestVersion
@@ -139,13 +202,14 @@ fun KlyoClientScreen(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text("KLYO VPN", style = MaterialTheme.typography.headlineSmall)
+                Text(stateLabel, style = MaterialTheme.typography.labelLarge)
 
                 OutlinedTextField(
                     value = vpnCode,
                     onValueChange = { vpnCode = it.uppercase() },
                     label = { Text("Code VPN unique") },
                     placeholder = { Text("KLYO-94F2-88C1") },
-                    enabled = !isConnected && !isConnecting,
+                    enabled = !isConnected && !isBusy,
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace),
                     modifier = Modifier.fillMaxWidth()
@@ -154,7 +218,7 @@ fun KlyoClientScreen(
                 session?.let { s ->
                     ExposedDropdownMenuBox(
                         expanded = nodeMenuExpanded,
-                        onExpandedChange = { if (!isConnected) nodeMenuExpanded = !nodeMenuExpanded }
+                        onExpandedChange = { if (!isConnected && !isBusy) nodeMenuExpanded = !nodeMenuExpanded }
                     ) {
                         OutlinedTextField(
                             value = s.nodes.getOrNull(selectedNodeIdx)?.let { "${it.name} · ${it.latencyMs} ms" } ?: "",
@@ -181,7 +245,7 @@ fun KlyoClientScreen(
 
                     ExposedDropdownMenuBox(
                         expanded = profileMenuExpanded,
-                        onExpandedChange = { if (!isConnected) profileMenuExpanded = !profileMenuExpanded }
+                        onExpandedChange = { if (!isConnected && !isBusy) profileMenuExpanded = !profileMenuExpanded }
                     ) {
                         OutlinedTextField(
                             value = s.profiles.getOrNull(selectedProfileIdx)?.name ?: "",
@@ -222,7 +286,7 @@ fun KlyoClientScreen(
 
             Button(
                 onClick = {
-                    if (isConnected || isConnecting) {
+                    if (isConnected || isBusy) {
                         onDisconnect()
                     } else {
                         scope.launch {
@@ -242,7 +306,7 @@ fun KlyoClientScreen(
             ) {
                 Text(
                     when {
-                        isConnecting -> "Connexion..."
+                        isBusy -> stateLabel
                         isConnected -> "Déconnecter"
                         else -> "Connecter"
                     }

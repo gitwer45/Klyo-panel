@@ -8,7 +8,7 @@ interface OverviewViewProps {
   nodes: VpsNode[];
   sessions: TunnelSession[];
   onDisconnectSession: (sessionId: string) => void;
-  onNavigate: (tab: 'nodes' | 'payloads' | 'codes' | 'partner' | 'android') => void;
+  onNavigate: (tab: 'nodes' | 'configs' | 'payloads' | 'codes' | 'partner' | 'android') => void;
 }
 
 export function OverviewView({

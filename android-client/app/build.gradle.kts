@@ -12,8 +12,12 @@ android {
         applicationId = "com.klyo.vpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.4.0"
+        versionCode = 15
+        versionName = "1.5.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
 
         // URL du Panel injectée au build (ex: gradle.properties / CI)
         buildConfigField(
@@ -21,6 +25,12 @@ android {
             "PANEL_BASE_URL",
             "\"${project.findProperty("KLYO_PANEL_URL") ?: "https://panel.klyo-vpn.net"}\""
         )
+    }
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDirs("src/main/jniLibs")
+        }
     }
 
     buildFeatures {

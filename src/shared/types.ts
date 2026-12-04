@@ -1,6 +1,76 @@
 export type NodeHealthStatus = 'online' | 'degraded' | 'offline';
 export type TunnelMode = 'ws_http' | 'ws_tls';
 export type VpnCodeStatus = 'unused' | 'active' | 'expired' | 'exhausted' | 'revoked';
+export type UserRole = 'owner' | 'support' | 'reseller';
+export type SshTransportMode = 'DIRECT_TARGET' | 'HTTP_PROXY';
+export type SshAuthMethod = 'password' | 'keyboard-interactive';
+
+export interface PanelUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  active: boolean;
+  totpEnabled: boolean;
+  creditBalanceXaf: number;
+  lastLoginAt: string | null;
+  createdAt: string;
+}
+
+export interface SshConfigFields {
+  host: string;
+  port: number;
+  authMethods: SshAuthMethod[];
+  username: string;
+  passwordMasked: string;
+  proxyHost: string;
+  proxyPort: number;
+  httpMethod: string;
+  payloadTemplate: string;
+  sniHost: string;
+  hostKeyFingerprintSha256: string;
+  hostKeyFingerprintMd5: string;
+  fingerprintVerified: boolean;
+  dnsServers: string[];
+  udpgwPort?: number | null;
+}
+
+export interface SshConfig {
+  id: string;
+  name: string;
+  assignmentMode: 'single';
+  transport: SshTransportMode;
+  active: boolean;
+  notes: string;
+  fields: SshConfigFields;
+  lastProbeStatus: 'verified' | 'reachable_unverified' | 'unreachable' | 'untested';
+  lastProbeDiagnostic: string;
+  lastProbedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actorUserId: string;
+  actorUsername: string;
+  actorRole: UserRole | 'system';
+  action: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
+  ipAddress: string;
+  createdAt: string;
+}
+
+export interface PanelSettings {
+  publicApiUrl: string;
+  telegramChatId: string;
+  telegramBotConfigured: boolean;
+  telegramAlertOnCodeCreate: boolean;
+  telegramAlertOnSecurity: boolean;
+  telegramAlertOnNodeDown: boolean;
+}
 
 export interface VpsNode {
   id: string;
@@ -25,6 +95,8 @@ export interface VpsNode {
   status: NodeHealthStatus;
   latencyMs: number;
   lastHeartbeatAt: string;
+  sshFingerprintSha256?: string;
+  sshFingerprintMd5?: string;
   createdAt: string;
 }
 
@@ -92,7 +164,10 @@ export interface VpnCode {
   status: VpnCodeStatus;
   activatedAt: string | null;
   expiresAt: string | null;
-  source: 'admin' | 'partner_api';
+  source: 'admin' | 'partner_api' | 'reseller';
+  ownerUserId?: string;
+  ownerUsername?: string;
+  sshConfigId?: string | null;
   partnerOrderId?: string;
   createdAt: string;
 }
@@ -105,6 +180,11 @@ export interface TunnelSession {
   nodeName: string;
   profileId: string;
   profileName: string;
+  sshConfigId?: string | null;
+  clientSessionUuid?: string;
+  lastHeartbeatId?: string;
+  recentHeartbeatIds?: string[];
+  closeReason?: string | null;
   deviceFingerprintHash: string;
   deviceModel: string;
   clientIp: string;
@@ -171,6 +251,8 @@ export interface AdminOverviewStats {
   totalCapacity: number;
   totalTrafficBytes: number;
   partnerRequests24h: number;
+  verifiedSshConfigs?: number;
+  resellerCreditBalanceXaf?: number;
 }
 
 export interface ClientBootstrapNode {
@@ -183,6 +265,8 @@ export interface ClientBootstrapNode {
   tlsPort: number;
   latencyMs: number;
   loadPercent: number;
+  sshFingerprintSha256?: string;
+  sshFingerprintMd5?: string;
 }
 
 export interface ClientBootstrapProfile {
@@ -195,6 +279,29 @@ export interface ClientBootstrapProfile {
   targetPort: number;
   renderedPayloadPreview: string;
   payloadTemplate: string;
+}
+
+export interface ClientAssignedSshConfig {
+  id: string;
+  name: string;
+  assignmentMode: 'single';
+  transport: SshTransportMode;
+  fields: {
+    host: string;
+    port: number;
+    authMethods: SshAuthMethod[];
+    username: string;
+    password: string;
+    proxyHost: string;
+    proxyPort: number;
+    httpMethod: string;
+    payloadTemplate: string;
+    sniHost: string;
+    hostKeyFingerprintSha256: string;
+    hostKeyFingerprintMd5: string;
+    dnsServers: string[];
+    udpgwPort?: number | null;
+  };
 }
 
 export interface ClientBootstrapResponse {
@@ -212,7 +319,13 @@ export interface ClientBootstrapResponse {
     username: string;
     ephemeralToken: string;
   };
+  assignedConfig?: ClientAssignedSshConfig | null;
   nodes: ClientBootstrapNode[];
   profiles: ClientBootstrapProfile[];
   appPolicy: AndroidAppPolicy;
+  clientCapabilities?: {
+    schemaVersion: number;
+    explicitSession: boolean;
+    udpgwSupported: boolean;
+  };
 }

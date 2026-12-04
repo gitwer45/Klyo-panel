@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
+  KeyRound,
   Server,
   Radio,
   Ticket,
   Webhook,
+  Users,
+  Settings,
   Smartphone,
   Sun,
   Moon,
@@ -15,10 +18,14 @@ import {
 } from 'lucide-react';
 import type {
   AdminOverviewStats,
+  AuditLogEntry,
+  PanelUser,
   PartnerApiKey,
   PartnerWalletTransaction,
+  SshConfig,
   TunnelProfile,
   TunnelSession,
+  UserRole,
   VpnPlan,
   VpsNode,
   WebhookDeliveryLog,
@@ -26,21 +33,41 @@ import type {
 import { panelApi, type EnrichedVpnCode } from './lib/api';
 import { AdminAuthGate } from './components/AdminAuthGate';
 import { OverviewView } from './components/OverviewView';
+import { ConfigsView } from './components/ConfigsView';
 import { NodesView } from './components/NodesView';
 import { PayloadsView } from './components/PayloadsView';
 import { CodesPlansView } from './components/CodesPlansView';
 import { PartnerApiView } from './components/PartnerApiView';
+import { TeamAuditView } from './components/TeamAuditView';
+import { SettingsView } from './components/SettingsView';
 import { AndroidKitView } from './components/AndroidKitView';
 
-type NavTab = 'overview' | 'nodes' | 'payloads' | 'codes' | 'partner' | 'android';
+type NavTab =
+  | 'overview'
+  | 'configs'
+  | 'nodes'
+  | 'payloads'
+  | 'codes'
+  | 'partner'
+  | 'team'
+  | 'settings'
+  | 'android';
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; Icon: typeof LayoutDashboard }> = [
-  { id: 'overview', label: 'Tableau de bord', Icon: LayoutDashboard },
-  { id: 'nodes', label: 'Nœuds VPS', Icon: Server },
-  { id: 'payloads', label: 'Payloads & Profils', Icon: Radio },
-  { id: 'codes', label: 'Codes & Forfaits', Icon: Ticket },
-  { id: 'partner', label: 'API Partenaire', Icon: Webhook },
-  { id: 'android', label: 'App Android', Icon: Smartphone },
+const ALL_NAV_ITEMS: Array<{
+  id: NavTab;
+  label: string;
+  Icon: typeof LayoutDashboard;
+  roles: UserRole[];
+}> = [
+  { id: 'overview', label: 'Tableau de bord', Icon: LayoutDashboard, roles: ['owner', 'support', 'reseller'] },
+  { id: 'configs', label: 'Configs SSH Direct', Icon: KeyRound, roles: ['owner', 'support'] },
+  { id: 'nodes', label: 'Nœuds VPS', Icon: Server, roles: ['owner', 'support'] },
+  { id: 'payloads', label: 'Payloads & Profils', Icon: Radio, roles: ['owner', 'support'] },
+  { id: 'codes', label: 'Codes & Forfaits', Icon: Ticket, roles: ['owner', 'support', 'reseller'] },
+  { id: 'partner', label: 'API Partenaire', Icon: Webhook, roles: ['owner'] },
+  { id: 'team', label: 'Équipe, 2FA & Audit', Icon: Users, roles: ['owner', 'support', 'reseller'] },
+  { id: 'settings', label: 'Paramètres & Backup', Icon: Settings, roles: ['owner'] },
+  { id: 'android', label: 'App Android', Icon: Smartphone, roles: ['owner', 'support', 'reseller'] },
 ];
 
 export default function App() {
@@ -52,6 +79,7 @@ export default function App() {
   }>({ loading: true, needsClaim: false, envOverrideActive: false });
 
   const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<PanelUser | null>(null);
   const [publicAndroidMode, setPublicAndroidMode] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -59,6 +87,7 @@ export default function App() {
 
   // Dashboard data
   const [stats, setStats] = useState<AdminOverviewStats | null>(null);
+  const [sshConfigs, setSshConfigs] = useState<SshConfig[]>([]);
   const [nodes, setNodes] = useState<VpsNode[]>([]);
   const [profiles, setProfiles] = useState<TunnelProfile[]>([]);
   const [plans, setPlans] = useState<VpnPlan[]>([]);
@@ -67,6 +96,8 @@ export default function App() {
   const [partners, setPartners] = useState<PartnerApiKey[]>([]);
   const [webhookLogs, setWebhookLogs] = useState<WebhookDeliveryLog[]>([]);
   const [partnerTransactions, setPartnerTransactions] = useState<PartnerWalletTransaction[]>([]);
+  const [users, setUsers] = useState<PanelUser[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
@@ -90,27 +121,47 @@ export default function App() {
     if (!adminToken) return;
     setSyncing(true);
     try {
-      const [ov, nd, pr, pl, cd, se, pt] = await Promise.all([
+      const me = await panelApi.getMe(adminToken);
+      setCurrentUser(me.user);
+      const role = me.user.role;
+
+      const basePromises = [
         panelApi.getOverview(adminToken),
-        panelApi.getNodes(adminToken),
-        panelApi.getProfiles(adminToken),
         panelApi.getPlans(adminToken),
         panelApi.getCodes(adminToken),
         panelApi.getSessions(adminToken),
-        panelApi.getPartners(adminToken),
-      ]);
+      ] as const;
+
+      const [ov, pl, cd, se] = await Promise.all(basePromises);
       setStats(ov);
-      setNodes(nd.nodes);
-      setProfiles(pr.profiles);
       setPlans(pl.plans);
       setCodes(cd.codes);
       setSessions(se.sessions);
-      setPartners(pt.partners);
-      setWebhookLogs(pt.webhookLogs);
-      setPartnerTransactions(pt.transactions || []);
+
+      if (role === 'owner' || role === 'support') {
+        const [cfgs, nd, pr, us, aud] = await Promise.all([
+          panelApi.getSshConfigs(adminToken),
+          panelApi.getNodes(adminToken),
+          panelApi.getProfiles(adminToken),
+          panelApi.getUsers(adminToken),
+          panelApi.getAuditLogs(adminToken),
+        ]);
+        setSshConfigs(cfgs.configs);
+        setNodes(nd.nodes);
+        setProfiles(pr.profiles);
+        setUsers(us.users);
+        setAuditLogs(aud.logs);
+      }
+
+      if (role === 'owner') {
+        const pt = await panelApi.getPartners(adminToken);
+        setPartners(pt.partners);
+        setWebhookLogs(pt.webhookLogs);
+        setPartnerTransactions(pt.transactions || []);
+      }
     } catch {
-      // Token expired or invalid
       setAdminToken(null);
+      setCurrentUser(null);
     } finally {
       setSyncing(false);
     }
@@ -153,8 +204,10 @@ export default function App() {
       <AdminAuthGate
         needsClaim={authStatus.needsClaim}
         envOverrideActive={authStatus.envOverrideActive}
-        onAuthenticated={(token) => {
+        onAuthenticated={(token, user) => {
           setAdminToken(token);
+          if (user) setCurrentUser(user);
+          setActiveTab('overview');
           setPublicAndroidMode(false);
           setAuthStatus((s) => ({ ...s, needsClaim: false }));
         }}
@@ -163,7 +216,15 @@ export default function App() {
     );
   }
 
-  const activeNavTitle = NAV_ITEMS.find((i) => i.id === activeTab)?.label || 'Tableau de bord';
+  const effectiveRole: UserRole = currentUser?.role || 'owner';
+  const visibleNavItems = ALL_NAV_ITEMS.filter((item) => item.roles.includes(effectiveRole));
+  const handleNavigate = (tab: NavTab) => {
+    if (visibleNavItems.some((item) => item.id === tab)) {
+      setActiveTab(tab);
+    }
+  };
+  const activeNavTitle =
+    visibleNavItems.find((i) => i.id === activeTab)?.label || 'Tableau de bord';
 
   return (
     <div className="min-h-screen bg-[#F4F6FA] dark:bg-[#080E1A] text-slate-900 dark:text-slate-100 flex">
@@ -174,10 +235,15 @@ export default function App() {
             <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
               KLYO VPN Panel
             </span>
+            {currentUser && (
+              <p className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                @{currentUser.username} · {currentUser.role}
+              </p>
+            )}
           </div>
 
           <nav aria-label="Navigation principale" className="space-y-1">
-            {NAV_ITEMS.map(({ id, label, Icon }) => (
+            {visibleNavItems.map(({ id, label, Icon }) => (
               <button
                 key={id}
                 type="button"
@@ -206,7 +272,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setAdminToken(null)}
+            onClick={() => {
+              setAdminToken(null);
+              setCurrentUser(null);
+            }}
             className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 whitespace-nowrap"
           >
             <LogOut className="h-4 w-4" aria-hidden="true" />
@@ -234,7 +303,7 @@ export default function App() {
                 </button>
               </div>
               <nav className="space-y-1">
-                {NAV_ITEMS.map(({ id, label, Icon }) => (
+                {visibleNavItems.map(({ id, label, Icon }) => (
                   <button
                     key={id}
                     type="button"
@@ -256,7 +325,10 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => setAdminToken(null)}
+              onClick={() => {
+                setAdminToken(null);
+                setCurrentUser(null);
+              }}
               className="flex items-center gap-2 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400"
             >
               <LogOut className="h-4 w-4" aria-hidden="true" />
@@ -287,7 +359,12 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-4 shrink-0">
+            {effectiveRole === 'reseller' && (
+              <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                Crédits : {(currentUser?.creditBalanceXaf ?? 0).toLocaleString('fr-FR')} XAF
+              </span>
+            )}
             <button
               type="button"
               onClick={refreshAll}
@@ -310,15 +387,24 @@ export default function App() {
                 await panelApi.disconnectSession(adminToken, id);
                 await refreshAll();
               }}
-              onNavigate={setActiveTab}
+              onNavigate={handleNavigate}
             />
           )}
 
-          {activeTab === 'nodes' && (
+          {activeTab === 'configs' && effectiveRole !== 'reseller' && (
+            <ConfigsView
+              token={adminToken}
+              userRole={effectiveRole}
+              configs={sshConfigs}
+              onRefresh={refreshAll}
+            />
+          )}
+
+          {activeTab === 'nodes' && effectiveRole !== 'reseller' && (
             <NodesView token={adminToken} nodes={nodes} onRefresh={refreshAll} />
           )}
 
-          {activeTab === 'payloads' && (
+          {activeTab === 'payloads' && effectiveRole !== 'reseller' && (
             <PayloadsView
               token={adminToken}
               profiles={profiles}
@@ -330,6 +416,8 @@ export default function App() {
           {activeTab === 'codes' && (
             <CodesPlansView
               token={adminToken}
+              userRole={effectiveRole}
+              resellerCreditBalanceXaf={currentUser?.creditBalanceXaf}
               plans={plans}
               codes={codes}
               onRefresh={refreshAll}
@@ -337,7 +425,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'partner' && (
+          {activeTab === 'partner' && effectiveRole === 'owner' && (
             <PartnerApiView
               token={adminToken}
               partners={partners}
@@ -349,9 +437,23 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'team' && (
+            <TeamAuditView
+              token={adminToken}
+              currentUser={currentUser}
+              users={users}
+              auditLogs={auditLogs}
+              onRefresh={refreshAll}
+            />
+          )}
+
+          {activeTab === 'settings' && effectiveRole === 'owner' && (
+            <SettingsView token={adminToken} />
+          )}
+
           {activeTab === 'android' && (
             <AndroidKitView
-              adminToken={adminToken}
+              adminToken={effectiveRole === 'reseller' ? null : adminToken}
               initialCode={testAndroidCode}
               onSessionChanged={refreshAll}
             />

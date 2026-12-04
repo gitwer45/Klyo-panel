@@ -1,0 +1,47 @@
+services:
+  klyo-panel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: klyo-panel
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      APP_URL: "https://${KLYO_DOMAIN:-panel.example.com}"
+      PUBLIC_PANEL_URL: "https://${KLYO_DOMAIN:-panel.example.com}"
+      ADMIN_PASSCODE: "${ADMIN_PASSCODE:-}"
+      SESSION_SECRET: "${SESSION_SECRET:?Définir SESSION_SECRET dans .env}"
+      PANEL_ENCRYPTION_KEY: "${PANEL_ENCRYPTION_KEY:?Définir PANEL_ENCRYPTION_KEY dans .env}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+    volumes:
+      - klyo_data:/app/.data
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: klyo-caddy
+    restart: unless-stopped
+    depends_on:
+      klyo-panel:
+        condition: service_healthy
+    environment:
+      KLYO_DOMAIN: "${KLYO_DOMAIN:?Définir KLYO_DOMAIN dans .env}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  klyo_data:
+  caddy_data:
+  caddy_config:

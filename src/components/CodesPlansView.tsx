@@ -14,13 +14,15 @@ import {
   Unlink,
   X,
 } from 'lucide-react';
-import type { VpnPlan } from '../shared/types';
+import type { UserRole, VpnPlan } from '../shared/types';
 import { formatBytes, formatRemainingTime } from '../shared/vpnCore';
 import { panelApi, type EnrichedVpnCode } from '../lib/api';
 import { StatusText } from './StatusText';
 
 interface CodesPlansViewProps {
   token: string;
+  userRole?: UserRole;
+  resellerCreditBalanceXaf?: number;
   plans: VpnPlan[];
   codes: EnrichedVpnCode[];
   onRefresh: () => Promise<void>;
@@ -39,16 +41,21 @@ function escapeCsvField(val: string | number): string {
 
 export function CodesPlansView({
   token,
+  userRole = 'owner',
+  resellerCreditBalanceXaf,
   plans,
   codes,
   onRefresh,
   onTestCodeInAndroid,
 }: CodesPlansViewProps) {
+  const isOwner = userRole === 'owner';
+  const canGenerate = userRole === 'owner' || userRole === 'reseller';
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
   const [selectedPlanId, setSelectedPlanId] = useState(plans[0]?.id || '');
   const [quantity, setQuantity] = useState('1');
   const [generating, setGenerating] = useState(false);
+  const [genError, setGenError] = useState<string | null>(null);
   const [lastCreatedBatch, setLastCreatedBatch] = useState<string[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -88,10 +95,13 @@ export function CodesPlansView({
     const targetPlan = selectedPlanId || plans[0]?.id;
     if (!targetPlan) return;
     setGenerating(true);
+    setGenError(null);
     try {
       const res = await panelApi.generateCodes(token, targetPlan, Number(quantity) || 1);
       setLastCreatedBatch(res.created.map((c) => c.code));
       await onRefresh();
+    } catch (err) {
+      setGenError(err instanceof Error ? err.message : 'Erreur génération.');
     } finally {
       setGenerating(false);
     }
@@ -203,14 +213,16 @@ export function CodesPlansView({
                 Durée, quota de données et limite d’appareils simultanés appliqués à la volée.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => (showPlanForm && !editingPlanId ? setShowPlanForm(false) : startCreatePlan())}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Nouveau forfait</span>
-            </button>
+            {isOwner && (
+              <button
+                type="button"
+                onClick={() => (showPlanForm && !editingPlanId ? setShowPlanForm(false) : startCreatePlan())}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Nouveau forfait</span>
+              </button>
+            )}
           </div>
 
           {showPlanForm && (
@@ -365,14 +377,16 @@ export function CodesPlansView({
                       Gros : {plan.wholesalePriceXaf} F
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => startEditPlan(plan)}
-                    aria-label={`Modifier le forfait ${plan.name}`}
-                    className="p-1.5 rounded-md text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-white dark:hover:bg-slate-800"
-                  >
-                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
+                  {isOwner && (
+                    <button
+                      type="button"
+                      onClick={() => startEditPlan(plan)}
+                      aria-label={`Modifier le forfait ${plan.name}`}
+                      className="p-1.5 rounded-md text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-white dark:hover:bg-slate-800"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -385,14 +399,16 @@ export function CodesPlansView({
           className="bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col justify-between space-y-4"
         >
           <div className="space-y-4">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Générateur de codes uniques
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Chaque code correspond à un compte SSH isolé provisionné à la demande.
-              </p>
-            </div>
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Générateur de codes uniques
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {userRole === 'reseller'
+                    ? `Solde crédits : ${(resellerCreditBalanceXaf ?? 0).toLocaleString('fr-FR')} XAF`
+                    : 'Chaque code correspond à un compte SSH isolé provisionné à la demande.'}
+                </p>
+              </div>
 
             <div>
               <label htmlFor="gen-plan" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -402,7 +418,8 @@ export function CodesPlansView({
                 id="gen-plan"
                 value={selectedPlanId || plans[0]?.id || ''}
                 onChange={(e) => setSelectedPlanId(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm"
+                disabled={!canGenerate}
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm disabled:opacity-50"
               >
                 {plans.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -422,10 +439,17 @@ export function CodesPlansView({
                 min={1}
                 max={50}
                 value={quantity}
+                disabled={!canGenerate}
                 onChange={(e) => setQuantity(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-mono tabular-nums"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-mono tabular-nums disabled:opacity-50"
               />
             </div>
+
+            {genError && (
+              <p role="alert" className="text-xs font-medium text-red-700 dark:text-red-400">
+                {genError}
+              </p>
+            )}
 
             {lastCreatedBatch.length > 0 && (
               <div className="p-3 rounded-lg bg-[#F4F6FA] dark:bg-slate-900/70 flex items-center justify-between gap-2">
@@ -452,10 +476,14 @@ export function CodesPlansView({
 
           <button
             type="submit"
-            disabled={generating}
-            className="w-full h-10 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium transition-colors whitespace-nowrap"
+            disabled={generating || !canGenerate}
+            className="w-full h-10 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-medium transition-colors whitespace-nowrap"
           >
-            {generating ? 'Génération...' : 'Générer le(s) code(s) VPN'}
+            {!canGenerate
+              ? 'Lecture seule (Support)'
+              : generating
+                ? 'Génération...'
+                : 'Générer le(s) code(s) VPN'}
           </button>
         </form>
       </section>
@@ -641,29 +669,33 @@ export function CodesPlansView({
                       >
                         <Smartphone className="h-4 w-4" aria-hidden="true" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await panelApi.topupCode(token, c.id, 168, 5);
-                          await onRefresh();
-                        }}
-                        aria-label={`Prolonger ${c.code} de 7 jours`}
-                        className="p-1.5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        <ClockPlus className="h-4 w-4" aria-hidden="true" />
-                      </button>
-                      {c.status === 'revoked' ? (
+                      {userRole !== 'reseller' && (
                         <button
                           type="button"
                           onClick={async () => {
-                            await panelApi.reactivateCode(token, c.id);
+                            await panelApi.topupCode(token, c.id, 168, 5);
                             await onRefresh();
                           }}
-                          aria-label={`Réactiver ${c.code}`}
-                          className="p-1.5 rounded-md text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                          aria-label={`Prolonger ${c.code} de 7 jours`}
+                          className="p-1.5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                         >
-                          <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                          <ClockPlus className="h-4 w-4" aria-hidden="true" />
                         </button>
+                      )}
+                      {c.status === 'revoked' ? (
+                        userRole !== 'reseller' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await panelApi.reactivateCode(token, c.id);
+                              await onRefresh();
+                            }}
+                            aria-label={`Réactiver ${c.code}`}
+                            className="p-1.5 rounded-md text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                          >
+                            <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        )
                       ) : (
                         <button
                           type="button"
@@ -677,17 +709,19 @@ export function CodesPlansView({
                           <Ban className="h-4 w-4" aria-hidden="true" />
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await panelApi.deleteCode(token, c.id);
-                          await onRefresh();
-                        }}
-                        aria-label={`Supprimer ${c.code}`}
-                        className="p-1.5 rounded-md text-slate-400 hover:text-red-700 dark:hover:text-red-400"
-                      >
-                        <Trash2 className="h-4 w-4" aria-hidden="true" />
-                      </button>
+                      {isOwner && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await panelApi.deleteCode(token, c.id);
+                            await onRefresh();
+                          }}
+                          aria-label={`Supprimer ${c.code}`}
+                          className="p-1.5 rounded-md text-slate-400 hover:text-red-700 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
