@@ -1,0 +1,6 @@
+{
+  "name": "KLYO VPN Panel",
+  "description": "Panel VPN indépendant multi-serveurs (Reverse Proxy SSH + WebSocket avec payload 80/443, codes uniques, API Partenaire et client Android natif).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
