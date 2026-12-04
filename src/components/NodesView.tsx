@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
-import { Plus, RefreshCw, Terminal, Trash2, Copy, Check, X } from 'lucide-react';
-import type { VpsNode } from '../shared/types';
+import { Plus, RefreshCw, Terminal, Trash2, Copy, Check, X, Pencil } from 'lucide-react';
+import type { NodeProbeReport, VpsNode } from '../shared/types';
 import { panelApi } from '../lib/api';
 import { StatusText } from './StatusText';
 
@@ -11,8 +11,10 @@ interface NodesViewProps {
 }
 
 export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
-  const [showAddForm, setShowAddForm] = useState(false);
+  const [showForm, setShowForm] = useState(false);
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [lastProbe, setLastProbe] = useState<NodeProbeReport | null>(null);
   const [scriptModal, setScriptModal] = useState<{ nodeName: string; script: string } | null>(null);
   const [copiedScript, setCopiedScript] = useState(false);
 
@@ -26,7 +28,33 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  async function handleCreateNode(e: FormEvent) {
+  function openCreateForm() {
+    setEditingNodeId(null);
+    setName('');
+    setCountry('Cameroun');
+    setCity('Yaoundé');
+    setHost('');
+    setIpAddress('');
+    setSniDomain('');
+    setMaxSessions('500');
+    setFormError(null);
+    setShowForm(true);
+  }
+
+  function openEditForm(node: VpsNode) {
+    setEditingNodeId(node.id);
+    setName(node.name);
+    setCountry(node.country);
+    setCity(node.city);
+    setHost(node.host);
+    setIpAddress(node.ipAddress);
+    setSniDomain(node.sniDomain);
+    setMaxSessions(String(node.maxSessions));
+    setFormError(null);
+    setShowForm(true);
+  }
+
+  async function handleSaveNode(e: FormEvent) {
     e.preventDefault();
     setFormError(null);
     if (!name.trim() || !host.trim() || !ipAddress.trim()) {
@@ -35,7 +63,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
     }
     setSaving(true);
     try {
-      await panelApi.createNode(token, {
+      const payload = {
         name: name.trim(),
         country: country.trim(),
         city: city.trim(),
@@ -43,15 +71,17 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
         ipAddress: ipAddress.trim(),
         sniDomain: (sniDomain || host).trim(),
         maxSessions: Number(maxSessions) || 500,
-      });
-      setName('');
-      setHost('');
-      setIpAddress('');
-      setSniDomain('');
-      setShowAddForm(false);
+      };
+      if (editingNodeId) {
+        await panelApi.updateNode(token, editingNodeId, payload);
+      } else {
+        await panelApi.createNode(token, payload);
+      }
+      setShowForm(false);
+      setEditingNodeId(null);
       await onRefresh();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Erreur lors de la création.');
+      setFormError(err instanceof Error ? err.message : 'Erreur lors de l’enregistrement.');
     } finally {
       setSaving(false);
     }
@@ -60,7 +90,8 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
   async function handleProbe(nodeId: string) {
     setProbingId(nodeId);
     try {
-      await panelApi.probeNode(token, nodeId);
+      const res = await panelApi.probeNode(token, nodeId);
+      setLastProbe(res.report);
       await onRefresh();
     } finally {
       setProbingId(null);
@@ -98,7 +129,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
         </div>
         <button
           type="button"
-          onClick={() => setShowAddForm((prev) => !prev)}
+          onClick={openCreateForm}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0"
         >
           <Plus className="h-4 w-4" aria-hidden="true" />
@@ -106,19 +137,49 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
         </button>
       </div>
 
-      {showAddForm && (
+      {lastProbe && (
+        <div
+          role="status"
+          className="bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5">
+              <StatusText state={lastProbe.status} />
+              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                {lastProbe.targetHost}
+              </span>
+              <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                HTTP 80 : {lastProbe.tcp80Ok ? 'OK' : 'KO'} · 101 Upgrade :{' '}
+                {lastProbe.handshake101Ok ? 'OK' : 'KO'} · TLS 443 :{' '}
+                {lastProbe.tls443Ok ? 'OK' : 'KO'}
+              </span>
+            </div>
+            <p className="text-slate-600 dark:text-slate-400">{lastProbe.diagnostic}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLastProbe(null)}
+            aria-label="Fermer le diagnostic sonde"
+            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 self-end sm:self-center"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {showForm && (
         <form
-          onSubmit={handleCreateNode}
+          onSubmit={handleSaveNode}
           className="bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4"
         >
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Nouveau serveur VPS Ubuntu
+              {editingNodeId ? 'Modifier le nœud VPS' : 'Nouveau serveur VPS Ubuntu'}
             </h3>
             <button
               type="button"
-              onClick={() => setShowAddForm(false)}
-              aria-label="Fermer le formulaire d'ajout"
+              onClick={() => setShowForm(false)}
+              aria-label="Fermer le formulaire nœud"
               className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
             >
               <X className="h-4 w-4" aria-hidden="true" />
@@ -135,7 +196,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="CM-Yaounde-Edge-04"
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm"
               />
             </div>
             <div>
@@ -147,7 +208,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                 value={host}
                 onChange={(e) => setHost(e.target.value)}
                 placeholder="cm4.klyo-edge.net"
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-mono"
               />
             </div>
             <div>
@@ -159,7 +220,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                 value={ipAddress}
                 onChange={(e) => setIpAddress(e.target.value)}
                 placeholder="102.214.52.14"
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-mono"
               />
             </div>
             <div>
@@ -170,7 +231,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                 id="node-country"
                 value={country}
                 onChange={(e) => setCountry(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm"
               />
             </div>
             <div>
@@ -181,7 +242,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                 id="node-city"
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm"
               />
             </div>
             <div>
@@ -194,7 +255,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                 min={10}
                 value={maxSessions}
                 onChange={(e) => setMaxSessions(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-mono"
               />
             </div>
           </div>
@@ -204,7 +265,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
           <div className="flex justify-end gap-3 pt-2">
             <button
               type="button"
-              onClick={() => setShowAddForm(false)}
+              onClick={() => setShowForm(false)}
               className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300"
             >
               Annuler
@@ -214,7 +275,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
               disabled={saving}
               className="px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium"
             >
-              {saving ? 'Enregistrement...' : 'Créer le nœud'}
+              {saving ? 'Enregistrement...' : editingNodeId ? 'Enregistrer' : 'Créer le nœud'}
             </button>
           </div>
         </form>
@@ -246,16 +307,16 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                   <td className="py-3.5 px-3">
                     <StatusText state={node.status} />
                   </td>
-                  <td className="py-3.5 px-3 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                  <td className="py-3.5 px-3 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                     WS {node.httpPort} · TLS {node.tlsPort} · SSH {node.sshPort} · UDP {node.udpgwPort}
                   </td>
-                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                     {node.cpuPercent}% / {node.ramPercent}%
                   </td>
-                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                     {node.activeSessions} / {node.maxSessions}
                   </td>
-                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                     {node.latencyMs} ms
                   </td>
                   <td className="py-3.5 px-5 text-right">
@@ -281,6 +342,14 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                       >
                         <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Script VPS</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditForm(node)}
+                        aria-label={`Modifier ${node.name}`}
+                        className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                      >
+                        <Pencil className="h-4 w-4" aria-hidden="true" />
                       </button>
                       <button
                         type="button"
@@ -313,7 +382,7 @@ export function NodesView({ token, nodes, onRefresh }: NodesViewProps) {
                   Déploiement automatisé Ubuntu — {scriptModal.nodeName}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Installe OpenSSH local, Reverse Proxy WebSocket (80), Stunnel TLS/SNI (443) et l’agent télémétrie.
+                  Installe OpenSSH, BadVPN UDPGW, Reverse Proxy WS (80), Stunnel TLS/SNI (443) et l’agent de sync.
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">

@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
@@ -32,12 +31,17 @@ import {
   verifySessionToken,
   type SignedTokenPayload,
 } from './server/cryptoUtils';
-import { getDb, saveDb, type StoredPartnerRecord } from './server/store';
+import { probeVpsNode } from './server/nodeProbe';
+import { SlidingWindowRateLimiter } from './server/rateLimit';
+import { getDb, recordPartnerTransaction, saveDb, type StoredPartnerRecord } from './server/store';
 import { generateVpsInstallScript } from './server/vpsTemplates';
 
 const PORT = 3000;
 const SESSION_SECRET =
   process.env.SESSION_SECRET?.trim() || generateSecureSecret('klyo_sess', 32);
+
+const authLimiter = new SlidingWindowRateLimiter(12, 60_000);
+const bootstrapLimiter = new SlidingWindowRateLimiter(25, 60_000);
 
 function getEnvAdminPasscode(): string {
   return process.env.ADMIN_PASSCODE?.trim() || '';
@@ -111,7 +115,6 @@ async function dispatchPartnerWebhook(
         httpStatus = res.status;
         delivered = res.ok;
       } catch {
-        // Distant test domain not reachable in sandbox; record attempt cleanly
         httpStatus = 502;
         delivered = false;
       }
@@ -230,6 +233,13 @@ function sanitizePartnerForResponse(p: StoredPartnerRecord) {
   };
 }
 
+function queueRevokeUsername(username: string) {
+  const db = getDb();
+  if (!db.pendingRevokeUsernames.includes(username)) {
+    db.pendingRevokeUsernames.push(username);
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -241,7 +251,7 @@ async function startServer() {
   });
 
   // =========================================================================
-  // 1. Admin Auth (First-Run Claim / Login)
+  // 1. Admin Auth (First-Run Claim / Login + Rate Limiting)
   // =========================================================================
   app.get('/api/admin/auth/status', (_req, res) => {
     const db = getDb();
@@ -253,6 +263,13 @@ async function startServer() {
   });
 
   app.post('/api/admin/auth/claim', (req, res) => {
+    const rl = authLimiter.check(`claim:${req.ip || 'local'}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Trop de tentatives. Patientez quelques secondes.' });
+      return;
+    }
+
     const db = getDb();
     if (getEnvAdminPasscode() || db.adminCredentialHash) {
       res.status(409).json({ error: 'Le compte administrateur est déjà configuré.' });
@@ -273,6 +290,13 @@ async function startServer() {
   });
 
   app.post('/api/admin/auth/login', (req, res) => {
+    const rl = authLimiter.check(`login:${req.ip || 'local'}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Trop de tentatives. Réessayez dans une minute.' });
+      return;
+    }
+
     const db = getDb();
     const password = String(req.body?.password || '').trim();
     if (!password) {
@@ -378,21 +402,51 @@ async function startServer() {
     res.status(201).json({ node });
   });
 
-  app.post('/api/admin/nodes/:id/probe', requireAdmin, (req, res) => {
+  app.patch('/api/admin/nodes/:id', requireAdmin, (req, res) => {
     const db = getDb();
     const node = db.nodes.find((n) => n.id === req.params.id);
     if (!node) {
       res.status(404).json({ error: 'Nœud VPS introuvable.' });
       return;
     }
-    node.lastHeartbeatAt = new Date().toISOString();
-    node.latencyMs = Math.max(18, Math.min(95, node.latencyMs + Math.round((Math.random() - 0.5) * 8)));
-    node.cpuPercent = Math.max(8, Math.min(82, node.cpuPercent + Math.round((Math.random() - 0.5) * 6)));
-    node.proxy80Active = true;
-    node.proxy443Active = true;
-    node.status = 'online';
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) node.name = req.body.name.trim();
+    if (typeof req.body?.country === 'string' && req.body.country.trim()) node.country = req.body.country.trim();
+    if (typeof req.body?.city === 'string' && req.body.city.trim()) node.city = req.body.city.trim();
+    if (typeof req.body?.host === 'string' && req.body.host.trim()) node.host = req.body.host.trim();
+    if (typeof req.body?.ipAddress === 'string' && req.body.ipAddress.trim()) node.ipAddress = req.body.ipAddress.trim();
+    if (typeof req.body?.sniDomain === 'string' && req.body.sniDomain.trim()) node.sniDomain = req.body.sniDomain.trim();
+    if (req.body?.httpPort !== undefined) node.httpPort = Math.max(1, Number(req.body.httpPort));
+    if (req.body?.tlsPort !== undefined) node.tlsPort = Math.max(1, Number(req.body.tlsPort));
+    if (req.body?.maxSessions !== undefined) node.maxSessions = Math.max(10, Number(req.body.maxSessions));
     saveDb();
     res.json({ node });
+  });
+
+  app.post('/api/admin/nodes/:id/probe', requireAdmin, async (req, res) => {
+    const db = getDb();
+    const node = db.nodes.find((n) => n.id === req.params.id);
+    if (!node) {
+      res.status(404).json({ error: 'Nœud VPS introuvable.' });
+      return;
+    }
+    const report = await probeVpsNode({
+      id: node.id,
+      host: node.host,
+      ipAddress: node.ipAddress,
+      sniDomain: node.sniDomain,
+      httpPort: node.httpPort,
+      tlsPort: node.tlsPort,
+    });
+
+    node.lastHeartbeatAt = report.checkedAt;
+    node.proxy80Active = report.tcp80Ok;
+    node.proxy443Active = report.tls443Ok;
+    node.status = report.status;
+    if (report.latencyMs > 0) {
+      node.latencyMs = report.latencyMs;
+    }
+    saveDb();
+    res.json({ node, report });
   });
 
   app.delete('/api/admin/nodes/:id', requireAdmin, (req, res) => {
@@ -472,6 +526,19 @@ async function startServer() {
       res.status(404).json({ error: 'Profil introuvable.' });
       return;
     }
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      profile.name = req.body.name.trim();
+    }
+    if (typeof req.body?.operator === 'string' && req.body.operator.trim()) {
+      profile.operator = req.body.operator.trim();
+    }
+    if (req.body?.mode === 'ws_http' || req.body?.mode === 'ws_tls') {
+      profile.mode = req.body.mode;
+      profile.targetPort = req.body.mode === 'ws_http' ? 80 : 443;
+    }
+    if (req.body?.nodeId !== undefined) {
+      profile.nodeId = req.body.nodeId ? String(req.body.nodeId) : null;
+    }
     if (typeof req.body?.active === 'boolean') profile.active = req.body.active;
     if (typeof req.body?.payloadTemplate === 'string') {
       const check = validatePayloadTemplate(req.body.payloadTemplate);
@@ -535,6 +602,28 @@ async function startServer() {
     db.plans.push(plan);
     saveDb();
     res.status(201).json({ plan });
+  });
+
+  app.patch('/api/admin/plans/:id', requireAdmin, (req, res) => {
+    const db = getDb();
+    const plan = db.plans.find((p) => p.id === req.params.id);
+    if (!plan) {
+      res.status(404).json({ error: 'Forfait introuvable.' });
+      return;
+    }
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) plan.name = req.body.name.trim();
+    if (typeof req.body?.audience === 'string') plan.audience = req.body.audience.trim();
+    if (req.body?.durationHours !== undefined) plan.durationHours = Math.max(1, Number(req.body.durationHours));
+    if (req.body?.quotaGb !== undefined) {
+      const gb = Math.max(0, Number(req.body.quotaGb));
+      plan.quotaBytes = gb > 0 ? gb * 1024 ** 3 : 0;
+    }
+    if (req.body?.maxDevices !== undefined) plan.maxDevices = Math.max(1, Number(req.body.maxDevices));
+    if (req.body?.wholesalePriceXaf !== undefined) plan.wholesalePriceXaf = Math.max(0, Number(req.body.wholesalePriceXaf));
+    if (req.body?.retailPriceXaf !== undefined) plan.retailPriceXaf = Math.max(0, Number(req.body.retailPriceXaf));
+    if (typeof req.body?.active === 'boolean') plan.active = req.body.active;
+    saveDb();
+    res.json({ plan });
   });
 
   app.get('/api/admin/codes', requireAdmin, (_req, res) => {
@@ -610,6 +699,7 @@ async function startServer() {
       return;
     }
     code.status = 'revoked';
+    queueRevokeUsername(code.sshUsername);
     for (const sess of db.sessions) {
       if (sess.codeId === code.id && sess.status === 'connected') {
         sess.status = 'disconnected';
@@ -628,8 +718,33 @@ async function startServer() {
       return;
     }
     code.status = code.activatedAt ? 'active' : 'unused';
+    db.pendingRevokeUsernames = db.pendingRevokeUsernames.filter((u) => u !== code.sshUsername);
     saveDb();
     res.json({ code });
+  });
+
+  app.delete('/api/admin/codes/:codeId/devices/:bindingId', requireAdmin, (req, res) => {
+    const db = getDb();
+    const idx = db.deviceBindings.findIndex(
+      (b) => b.codeId === req.params.codeId && b.id === req.params.bindingId
+    );
+    if (idx === -1) {
+      res.status(404).json({ error: 'Appareil lié introuvable.' });
+      return;
+    }
+    const [removed] = db.deviceBindings.splice(idx, 1);
+    for (const sess of db.sessions) {
+      if (
+        sess.codeId === removed.codeId &&
+        sess.deviceFingerprintHash === removed.deviceFingerprintHash &&
+        sess.status === 'connected'
+      ) {
+        sess.status = 'disconnected';
+        sess.disconnectedAt = new Date().toISOString();
+      }
+    }
+    saveDb();
+    res.json({ deleted: true });
   });
 
   app.delete('/api/admin/codes/:id', requireAdmin, (req, res) => {
@@ -640,6 +755,7 @@ async function startServer() {
       return;
     }
     const [removed] = db.codes.splice(idx, 1);
+    queueRevokeUsername(removed.sshUsername);
     db.deviceBindings = db.deviceBindings.filter((b) => b.codeId !== removed.id);
     db.sessions = db.sessions.filter((s) => s.codeId !== removed.id);
     saveDb();
@@ -664,16 +780,21 @@ async function startServer() {
     if (node && node.activeSessions > 0) {
       node.activeSessions -= 1;
     }
+    const code = db.codes.find((c) => c.id === session.codeId);
+    if (code) {
+      queueRevokeUsername(code.sshUsername);
+    }
     saveDb();
     res.json({ session });
   });
 
-  // --- Partners & Webhooks ---
+  // --- Partners & Wallet Transactions & Webhooks ---
   app.get('/api/admin/partners', requireAdmin, (_req, res) => {
     const db = getDb();
     res.json({
       partners: db.partners.map(sanitizePartnerForResponse),
       webhookLogs: db.webhookLogs,
+      transactions: db.partnerTransactions,
     });
   });
 
@@ -715,7 +836,21 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     db.partners.unshift(record);
-    saveDb();
+    if (walletBalanceXaf > 0) {
+      recordPartnerTransaction({
+        id: generateSecureSecret('ptx', 6),
+        partnerId: record.id,
+        partnerName: record.name,
+        type: 'credit',
+        amountXaf: walletBalanceXaf,
+        balanceAfterXaf: walletBalanceXaf,
+        reference: 'INIT-DEPOT',
+        note: 'Solde initial à la création du partenaire',
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      saveDb();
+    }
 
     res.status(201).json({
       partner: sanitizePartnerForResponse(record),
@@ -724,6 +859,75 @@ async function startServer() {
         webhookSecret: rawWebhookSecret,
       },
     });
+  });
+
+  app.patch('/api/admin/partners/:id', requireAdmin, (req, res) => {
+    const db = getDb();
+    const partner = db.partners.find((p) => p.id === req.params.id);
+    if (!partner) {
+      res.status(404).json({ error: 'Partenaire introuvable.' });
+      return;
+    }
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      partner.name = req.body.name.trim();
+    }
+    if (typeof req.body?.webhookUrl === 'string') {
+      const trimmed = req.body.webhookUrl.trim();
+      if (trimmed) {
+        const check = validateSafeWebhookUrl(trimmed);
+        if (!check.ok) {
+          res.status(400).json({ error: check.error });
+          return;
+        }
+      }
+      partner.webhookUrl = trimmed;
+    }
+    if (req.body?.mode === 'direct' || req.body?.mode === 'wallet') {
+      partner.mode = req.body.mode;
+    }
+    if (typeof req.body?.active === 'boolean') {
+      partner.active = req.body.active;
+    }
+
+    let rotatedKey: string | undefined;
+    if (req.body?.rotateKey === true) {
+      rotatedKey = generateSecureSecret('klyo_pk', 18);
+      partner.keyPrefix = rotatedKey.slice(0, 12);
+      partner.apiKeyMasked = `${rotatedKey.slice(0, 12)}••••••••••••`;
+      partner.apiKeyHash = sha256Hex(rotatedKey);
+    }
+
+    saveDb();
+    res.json({
+      partner: sanitizePartnerForResponse(partner),
+      rotatedApiKey: rotatedKey,
+    });
+  });
+
+  app.post('/api/admin/partners/:id/topup', requireAdmin, (req, res) => {
+    const db = getDb();
+    const partner = db.partners.find((p) => p.id === req.params.id);
+    if (!partner) {
+      res.status(404).json({ error: 'Partenaire introuvable.' });
+      return;
+    }
+    const amountXaf = Math.max(100, Number(req.body?.amountXaf || 0));
+    const note = String(req.body?.note || 'Recharge wallet administrateur').trim().slice(0, 120);
+
+    partner.walletBalanceXaf += amountXaf;
+    recordPartnerTransaction({
+      id: generateSecureSecret('ptx', 6),
+      partnerId: partner.id,
+      partnerName: partner.name,
+      type: 'credit',
+      amountXaf,
+      balanceAfterXaf: partner.walletBalanceXaf,
+      reference: generateSecureSecret('topup', 4).toUpperCase(),
+      note,
+      createdAt: new Date().toISOString(),
+    });
+
+    res.json({ partner: sanitizePartnerForResponse(partner) });
   });
 
   app.delete('/api/admin/partners/:id', requireAdmin, (req, res) => {
@@ -768,6 +972,7 @@ async function startServer() {
       return;
     }
 
+    const orderId = generateSecureSecret('ord', 5);
     if (partner.mode === 'wallet') {
       if (partner.walletBalanceXaf < plan.wholesalePriceXaf) {
         res.status(402).json({ error: 'Solde wallet partenaire insuffisant.' });
@@ -777,10 +982,24 @@ async function startServer() {
     }
     partner.requestsCount += 1;
 
-    const orderId = generateSecureSecret('ord', 5);
     const code = createVpnCodeForPlan(plan, 'partner_api', orderId);
     db.codes.unshift(code);
-    saveDb();
+
+    if (partner.mode === 'wallet') {
+      recordPartnerTransaction({
+        id: generateSecureSecret('ptx', 6),
+        partnerId: partner.id,
+        partnerName: partner.name,
+        type: 'debit',
+        amountXaf: plan.wholesalePriceXaf,
+        balanceAfterXaf: partner.walletBalanceXaf,
+        reference: orderId,
+        note: `Commande sandbox · ${plan.name} (${code.code})`,
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      saveDb();
+    }
 
     const webhookLog = await dispatchPartnerWebhook(
       partner,
@@ -882,7 +1101,22 @@ async function startServer() {
     const orderId = externalRef || generateSecureSecret('ord', 5);
     const createdCode = createVpnCodeForPlan(plan, 'partner_api', orderId);
     db.codes.unshift(createdCode);
-    saveDb();
+
+    if (partner.mode === 'wallet') {
+      recordPartnerTransaction({
+        id: generateSecureSecret('ptx', 6),
+        partnerId: partner.id,
+        partnerName: partner.name,
+        type: 'debit',
+        amountXaf: plan.wholesalePriceXaf,
+        balanceAfterXaf: partner.walletBalanceXaf,
+        reference: orderId,
+        note: `API v1 · ${plan.name} (${createdCode.code})`,
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      saveDb();
+    }
 
     await dispatchPartnerWebhook(partner, 'code.created', {
       orderId,
@@ -961,6 +1195,13 @@ async function startServer() {
   // 4. Android Client API (Auth par Code Unique + Bootstrap Dynamique)
   // =========================================================================
   app.post('/api/client/bootstrap', (req, res) => {
+    const rl = bootstrapLimiter.check(`boot:${req.ip || 'local'}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Trop de requêtes. Réessayez dans quelques secondes.' });
+      return;
+    }
+
     const db = getDb();
     const rawCode = String(req.body?.code || '');
     const deviceId = String(req.body?.device_id || '').trim();
@@ -1018,6 +1259,16 @@ async function startServer() {
       codeRecord.status = 'active';
     }
 
+    const ephemeralToken = generateSecureSecret('eph', 12);
+    db.pendingAccountSync.push({
+      username: codeRecord.sshUsername,
+      ephemeralPassword: ephemeralToken,
+      expiresAt: codeRecord.expiresAt!,
+    });
+    if (db.pendingAccountSync.length > 200) {
+      db.pendingAccountSync.shift();
+    }
+
     saveDb();
 
     const postHealth = computeCodeHealth(codeRecord, nowMs);
@@ -1051,7 +1302,7 @@ async function startServer() {
       boundDevicesCount: db.deviceBindings.filter((b) => b.codeId === codeRecord.id).length,
       tunnelAccount: {
         username: codeRecord.sshUsername,
-        ephemeralToken: generateSecureSecret('eph', 12),
+        ephemeralToken,
       },
       nodes: activeNodes.map((n) => ({
         id: n.id,
@@ -1189,6 +1440,7 @@ async function startServer() {
 
     const health = computeCodeHealth(codeRecord);
     if (!health.isUsable) {
+      queueRevokeUsername(codeRecord.sshUsername);
       if (session && session.status === 'connected') {
         session.status = 'disconnected';
         session.disconnectedAt = new Date().toISOString();
@@ -1233,7 +1485,7 @@ async function startServer() {
   });
 
   // =========================================================================
-  // 5. VPS Agent Heartbeat Route
+  // 5. VPS Agent Heartbeat & Bidirectional SSH Account Sync
   // =========================================================================
   app.post('/api/agent/heartbeat', (req, res) => {
     const db = getDb();
@@ -1252,9 +1504,32 @@ async function startServer() {
     node.proxy443Active = Boolean(req.body?.proxy443Active ?? true);
     node.status = node.proxy80Active && node.proxy443Active ? 'online' : 'degraded';
     node.lastHeartbeatAt = new Date().toISOString();
+
+    const revokeSet = new Set(db.pendingRevokeUsernames);
+    const agentSessions = Array.isArray(req.body?.sessions) ? req.body.sessions : [];
+    for (const s of agentSessions) {
+      const uname = typeof s?.username === 'string' ? s.username : '';
+      if (!uname) continue;
+      const code = db.codes.find((c) => c.sshUsername === uname);
+      if (!code) continue;
+      const health = computeCodeHealth(code);
+      if (!health.isUsable) {
+        revokeSet.add(uname);
+      }
+    }
+
+    const syncAccounts = [...db.pendingAccountSync];
+    const revokeUsernames = Array.from(revokeSet);
+    db.pendingAccountSync = [];
+    db.pendingRevokeUsernames = [];
     saveDb();
 
-    res.json({ ok: true, status: node.status });
+    res.json({
+      ok: true,
+      status: node.status,
+      syncAccounts,
+      revokeUsernames,
+    });
   });
 
   // =========================================================================

@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type {
   AndroidAppPolicy,
   DeviceBinding,
   PartnerApiKey,
+  PartnerWalletTransaction,
   TunnelProfile,
   TunnelSession,
   VpnCode,
@@ -18,6 +20,12 @@ export interface StoredPartnerRecord extends PartnerApiKey {
   webhookSecret: string;
 }
 
+export interface PendingVpsAccountSync {
+  username: string;
+  ephemeralPassword: string;
+  expiresAt: string;
+}
+
 export interface PanelDatabase {
   adminCredentialHash: string | null;
   nodes: VpsNode[];
@@ -27,12 +35,16 @@ export interface PanelDatabase {
   deviceBindings: DeviceBinding[];
   sessions: TunnelSession[];
   partners: StoredPartnerRecord[];
+  partnerTransactions: PartnerWalletTransaction[];
   webhookLogs: WebhookDeliveryLog[];
   appPolicy: AndroidAppPolicy;
+  pendingAccountSync: PendingVpsAccountSync[];
+  pendingRevokeUsernames: string[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const DB_FILE = path.join(DATA_DIR, 'klyo-panel.json');
+const DEFAULT_DATA_DIR = path.resolve(process.cwd(), '.data');
+const DEFAULT_SQLITE_FILE = path.join(DEFAULT_DATA_DIR, 'klyo-panel.db');
+const LEGACY_JSON_FILE = path.join(DEFAULT_DATA_DIR, 'klyo-panel.json');
 
 function createSeedDatabase(): PanelDatabase {
   const now = Date.now();
@@ -388,6 +400,19 @@ function createSeedDatabase(): PanelDatabase {
         createdAt: iso(-15 * 86400_000),
       },
     ],
+    partnerTransactions: [
+      {
+        id: 'ptx_seed_1',
+        partnerId: 'partner_klyo_boutique',
+        partnerName: 'Boutique KLYO Indépendante',
+        type: 'credit',
+        amountXaf: 125_000,
+        balanceAfterXaf: 125_000,
+        reference: 'DEPOT-INIT-01',
+        note: 'Provision initiale wallet partenaire',
+        createdAt: iso(-15 * 86400_000),
+      },
+    ],
     webhookLogs: [
       {
         id: 'wh_seed_1',
@@ -408,25 +433,99 @@ function createSeedDatabase(): PanelDatabase {
       forceUpdate: false,
       announcement: 'Profils Orange 80 & MTN TLS 443 mis à jour automatiquement.',
     },
+    pendingAccountSync: [],
+    pendingRevokeUsernames: [],
   };
 }
 
+let sqliteDb: DatabaseSync | null = null;
 let cachedDb: PanelDatabase | null = null;
+let currentDbFilePath: string = DEFAULT_SQLITE_FILE;
+
+function ensureSchema(db: DatabaseSync): void {
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    CREATE TABLE IF NOT EXISTS kv_state (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS partner_transactions (
+      id TEXT PRIMARY KEY,
+      partner_id TEXT NOT NULL,
+      partner_name TEXT NOT NULL,
+      type TEXT NOT NULL,
+      amount_xaf INTEGER NOT NULL,
+      balance_after_xaf INTEGER NOT NULL,
+      reference TEXT NOT NULL,
+      note TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+}
+
+export function initStore(dbFilePath: string = DEFAULT_SQLITE_FILE): void {
+  currentDbFilePath = dbFilePath;
+  const dir = path.dirname(dbFilePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  sqliteDb = new DatabaseSync(dbFilePath);
+  ensureSchema(sqliteDb);
+  cachedDb = null;
+}
+
+function getSqlite(): DatabaseSync {
+  if (!sqliteDb) {
+    initStore(currentDbFilePath);
+  }
+  return sqliteDb!;
+}
 
 export function getDb(): PanelDatabase {
   if (cachedDb) return cachedDb;
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  if (fs.existsSync(DB_FILE)) {
+  const sql = getSqlite();
+  const row = sql
+    .prepare('SELECT value_json FROM kv_state WHERE key = ?')
+    .get('panel_state') as { value_json: string } | undefined;
+
+  if (row?.value_json) {
     try {
-      const raw = fs.readFileSync(DB_FILE, 'utf8');
-      cachedDb = JSON.parse(raw) as PanelDatabase;
+      const parsed = JSON.parse(row.value_json) as Partial<PanelDatabase>;
+      const seed = createSeedDatabase();
+      cachedDb = {
+        ...seed,
+        ...parsed,
+        partnerTransactions: parsed.partnerTransactions ?? seed.partnerTransactions,
+        pendingAccountSync: parsed.pendingAccountSync ?? [],
+        pendingRevokeUsernames: parsed.pendingRevokeUsernames ?? [],
+      };
       return cachedDb;
     } catch {
-      // Corrupted file fallback to clean seed
+      // fallback to legacy or seed
     }
   }
+
+  // Migrate legacy JSON if present
+  if (currentDbFilePath === DEFAULT_SQLITE_FILE && fs.existsSync(LEGACY_JSON_FILE)) {
+    try {
+      const legacy = JSON.parse(fs.readFileSync(LEGACY_JSON_FILE, 'utf8')) as Partial<PanelDatabase>;
+      const seed = createSeedDatabase();
+      cachedDb = {
+        ...seed,
+        ...legacy,
+        partnerTransactions: legacy.partnerTransactions ?? seed.partnerTransactions,
+        pendingAccountSync: legacy.pendingAccountSync ?? [],
+        pendingRevokeUsernames: legacy.pendingRevokeUsernames ?? [],
+      };
+      saveDb();
+      return cachedDb;
+    } catch {
+      // ignore corrupted legacy
+    }
+  }
+
   cachedDb = createSeedDatabase();
   saveDb();
   return cachedDb;
@@ -434,10 +533,47 @@ export function getDb(): PanelDatabase {
 
 export function saveDb(): void {
   if (!cachedDb) return;
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  const sql = getSqlite();
+  const now = new Date().toISOString();
+  const stmt = sql.prepare(`
+    INSERT INTO kv_state (key, value_json, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value_json = excluded.value_json,
+      updated_at = excluded.updated_at
+  `);
+  stmt.run('panel_state', JSON.stringify(cachedDb), now);
+}
+
+export function recordPartnerTransaction(tx: PartnerWalletTransaction): void {
+  const db = getDb();
+  db.partnerTransactions.unshift(tx);
+  if (db.partnerTransactions.length > 100) {
+    db.partnerTransactions.length = 100;
   }
-  const tmpPath = `${DB_FILE}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(cachedDb, null, 2), 'utf8');
-  fs.renameSync(tmpPath, DB_FILE);
+  const sql = getSqlite();
+  sql.prepare(`
+    INSERT OR IGNORE INTO partner_transactions
+    (id, partner_id, partner_name, type, amount_xaf, balance_after_xaf, reference, note, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    tx.id,
+    tx.partnerId,
+    tx.partnerName,
+    tx.type,
+    tx.amountXaf,
+    tx.balanceAfterXaf,
+    tx.reference,
+    tx.note,
+    tx.createdAt
+  );
+  saveDb();
+}
+
+export function closeStoreForTests(): void {
+  if (sqliteDb) {
+    sqliteDb.close();
+    sqliteDb = null;
+  }
+  cachedDb = null;
 }

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Plus, Trash2, CheckCircle2, AlertTriangle, X } from 'lucide-react';
+import { Plus, Trash2, CheckCircle2, AlertTriangle, X, Pencil } from 'lucide-react';
 import type { TunnelProfile, VpsNode } from '../shared/types';
 import { renderPayload, validatePayloadTemplate } from '../shared/vpnCore';
 import { panelApi } from '../lib/api';
@@ -16,6 +16,7 @@ const DEFAULT_TEMPLATE =
 
 export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsViewProps) {
   const [showEditor, setShowEditor] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [selectedPreviewId, setSelectedPreviewId] = useState<string>(profiles[0]?.id || '');
 
   const [name, setName] = useState('');
@@ -39,7 +40,31 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
   const inspectedNode =
     (inspectedProfile?.nodeId && nodes.find((n) => n.id === inspectedProfile.nodeId)) || nodes[0];
 
-  async function handleCreate(e: FormEvent) {
+  function startCreate() {
+    setEditingId(null);
+    setName('');
+    setOperator('Orange Cameroun');
+    setMode('ws_tls');
+    setNodeId('');
+    setSniHost('m.orange.cm');
+    setPayloadTemplate(DEFAULT_TEMPLATE);
+    setFormError(null);
+    setShowEditor(true);
+  }
+
+  function startEdit(prof: TunnelProfile) {
+    setEditingId(prof.id);
+    setName(prof.name);
+    setOperator(prof.operator);
+    setMode(prof.mode);
+    setNodeId(prof.nodeId || '');
+    setSniHost(prof.sniHost);
+    setPayloadTemplate(prof.payloadTemplate);
+    setFormError(null);
+    setShowEditor(true);
+  }
+
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setFormError(null);
     if (!name.trim() || !sniHost.trim() || !validation.valid) {
@@ -48,19 +73,25 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
     }
     setSaving(true);
     try {
-      await panelApi.createProfile(token, {
+      const payload = {
         name: name.trim(),
         operator: operator.trim(),
         mode,
         nodeId: nodeId || null,
         sniHost: sniHost.trim(),
         payloadTemplate,
-      });
+      };
+      if (editingId) {
+        await panelApi.updateProfile(token, editingId, payload);
+      } else {
+        await panelApi.createProfile(token, payload);
+      }
+      setEditingId(null);
       setName('');
       setShowEditor(false);
       await onRefresh();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Erreur lors de la création.');
+      setFormError(err instanceof Error ? err.message : 'Erreur lors de la sauvegarde.');
     } finally {
       setSaving(false);
     }
@@ -89,7 +120,7 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
         </div>
         <button
           type="button"
-          onClick={() => setShowEditor((prev) => !prev)}
+          onClick={() => (showEditor && !editingId ? setShowEditor(false) : startCreate())}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0"
         >
           <Plus className="h-4 w-4" aria-hidden="true" />
@@ -99,16 +130,19 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
 
       {showEditor && (
         <form
-          onSubmit={handleCreate}
+          onSubmit={handleSubmit}
           className="bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
         >
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Éditeur structuré de payload [crlf]
+              {editingId ? 'Modifier le profil payload [crlf]' : 'Éditeur structuré de payload [crlf]'}
             </h3>
             <button
               type="button"
-              onClick={() => setShowEditor(false)}
+              onClick={() => {
+                setShowEditor(false);
+                setEditingId(null);
+              }}
               aria-label="Fermer l'éditeur payload"
               className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
             >
@@ -126,7 +160,7 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Orange CM · TLS SNI Fast 443"
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm"
               />
             </div>
             <div>
@@ -137,7 +171,7 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
                 id="prof-operator"
                 value={operator}
                 onChange={(e) => setOperator(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm"
               />
             </div>
             <div>
@@ -148,7 +182,7 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
                 id="prof-mode"
                 value={mode}
                 onChange={(e) => setMode(e.target.value as 'ws_http' | 'ws_tls')}
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm"
               >
                 <option value="ws_tls">WebSocket + TLS SNI (Port 443)</option>
                 <option value="ws_http">WebSocket HTTP (Port 80)</option>
@@ -163,7 +197,7 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
                 value={sniHost}
                 onChange={(e) => setSniHost(e.target.value)}
                 placeholder="m.orange.cm"
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-mono"
               />
             </div>
             <div className="md:col-span-2">
@@ -174,7 +208,7 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
                 id="prof-node"
                 value={nodeId}
                 onChange={(e) => setNodeId(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm"
               >
                 <option value="">Tous les nœuds actifs</option>
                 {nodes.map((n) => (
@@ -196,7 +230,7 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
                 rows={4}
                 value={payloadTemplate}
                 onChange={(e) => setPayloadTemplate(e.target.value)}
-                className="w-full p-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono leading-relaxed"
+                className="w-full p-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-xs font-mono leading-relaxed"
               />
               <div className="mt-2 space-y-1">
                 <div className="flex items-center gap-1.5 text-xs">
@@ -237,8 +271,11 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
           <div className="flex justify-end gap-3">
             <button
               type="button"
-              onClick={() => setShowEditor(false)}
-              className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+              onClick={() => {
+                setShowEditor(false);
+                setEditingId(null);
+              }}
+              className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200"
             >
               Annuler
             </button>
@@ -247,7 +284,7 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
               disabled={saving}
               className="px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium"
             >
-              {saving ? 'Enregistrement...' : 'Publier le profil'}
+              {saving ? 'Enregistrement...' : editingId ? 'Enregistrer les modifications' : 'Publier le profil'}
             </button>
           </div>
         </form>
@@ -282,17 +319,25 @@ export function PayloadsView({ token, profiles, nodes, onRefresh }: PayloadsView
                         {prof.operator} · {prof.active ? 'Diffusé sur Android' : 'Désactivé'}
                       </p>
                     </td>
-                    <td className="py-3.5 px-3 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                    <td className="py-3.5 px-3 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                       {prof.mode === 'ws_tls' ? 'TLS SNI :443' : 'HTTP WS :80'}
                     </td>
-                    <td className="py-3.5 px-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+                    <td className="py-3.5 px-3 font-mono text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                       {prof.sniHost}
                     </td>
                     <td
                       className="py-3.5 px-5 text-right"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="inline-flex items-center gap-2">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => startEdit(prof)}
+                          aria-label={`Modifier le profil ${prof.name}`}
+                          className="p-1.5 rounded-md text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleToggle(prof)}

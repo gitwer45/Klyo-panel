@@ -16,6 +16,7 @@ import {
 import type {
   AdminOverviewStats,
   PartnerApiKey,
+  PartnerWalletTransaction,
   TunnelProfile,
   TunnelSession,
   VpnPlan,
@@ -65,6 +66,7 @@ export default function App() {
   const [sessions, setSessions] = useState<TunnelSession[]>([]);
   const [partners, setPartners] = useState<PartnerApiKey[]>([]);
   const [webhookLogs, setWebhookLogs] = useState<WebhookDeliveryLog[]>([]);
+  const [partnerTransactions, setPartnerTransactions] = useState<PartnerWalletTransaction[]>([]);
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
@@ -105,6 +107,7 @@ export default function App() {
       setSessions(se.sessions);
       setPartners(pt.partners);
       setWebhookLogs(pt.webhookLogs);
+      setPartnerTransactions(pt.transactions || []);
     } catch {
       // Token expired or invalid
       setAdminToken(null);
@@ -339,6 +342,7 @@ export default function App() {
               token={adminToken}
               partners={partners}
               webhookLogs={webhookLogs}
+              transactions={partnerTransactions}
               plans={plans}
               onRefresh={refreshAll}
               onTestCodeInAndroid={handleTestCodeInAndroid}

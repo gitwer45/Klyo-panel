@@ -2,12 +2,15 @@ import type {
   AdminOverviewStats,
   AndroidAppPolicy,
   ClientBootstrapResponse,
+  DeviceBinding,
+  NodeProbeReport,
+  PartnerApiKey,
+  PartnerWalletTransaction,
   TunnelProfile,
   TunnelSession,
   VpnCode,
   VpnPlan,
   VpsNode,
-  PartnerApiKey,
   WebhookDeliveryLog,
 } from '../shared/types';
 
@@ -16,6 +19,7 @@ export interface EnrichedVpnCode extends VpnCode {
   remainingBytes: number | null;
   remainingSeconds: number | null;
   boundDevicesCount: number;
+  boundDevices: DeviceBinding[];
 }
 
 export interface AndroidKitFile {
@@ -85,8 +89,33 @@ export const panelApi = {
       token
     ),
 
+  updateNode: (
+    token: string,
+    id: string,
+    payload: Partial<{
+      name: string;
+      country: string;
+      city: string;
+      host: string;
+      ipAddress: string;
+      sniDomain: string;
+      maxSessions: number;
+      httpPort: number;
+      tlsPort: number;
+    }>
+  ) =>
+    requestJson<{ node: VpsNode }>(
+      `/api/admin/nodes/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      token
+    ),
+
   probeNode: (token: string, id: string) =>
-    requestJson<{ node: VpsNode }>(`/api/admin/nodes/${id}/probe`, { method: 'POST' }, token),
+    requestJson<{ node: VpsNode; report: NodeProbeReport }>(
+      `/api/admin/nodes/${id}/probe`,
+      { method: 'POST' },
+      token
+    ),
 
   deleteNode: (token: string, id: string) =>
     requestJson<{ deleted: boolean }>(`/api/admin/nodes/${id}`, { method: 'DELETE' }, token),
@@ -115,6 +144,25 @@ export const panelApi = {
     requestJson<{ profile: TunnelProfile }>(
       '/api/admin/profiles',
       { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  updateProfile: (
+    token: string,
+    id: string,
+    payload: Partial<{
+      name: string;
+      operator: string;
+      mode: 'ws_http' | 'ws_tls';
+      nodeId: string | null;
+      sniHost: string;
+      payloadTemplate: string;
+      active: boolean;
+    }>
+  ) =>
+    requestJson<{ profile: TunnelProfile }>(
+      `/api/admin/profiles/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
       token
     ),
 
@@ -149,6 +197,26 @@ export const panelApi = {
       token
     ),
 
+  updatePlan: (
+    token: string,
+    id: string,
+    payload: Partial<{
+      name: string;
+      audience: string;
+      durationHours: number;
+      quotaGb: number;
+      maxDevices: number;
+      wholesalePriceXaf: number;
+      retailPriceXaf: number;
+      active: boolean;
+    }>
+  ) =>
+    requestJson<{ plan: VpnPlan }>(
+      `/api/admin/plans/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      token
+    ),
+
   getCodes: (token: string) =>
     requestJson<{ codes: EnrichedVpnCode[] }>('/api/admin/codes', {}, token),
 
@@ -172,6 +240,13 @@ export const panelApi = {
   reactivateCode: (token: string, id: string) =>
     requestJson<{ code: VpnCode }>(`/api/admin/codes/${id}/reactivate`, { method: 'POST' }, token),
 
+  unbindDevice: (token: string, codeId: string, bindingId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/admin/codes/${codeId}/devices/${bindingId}`,
+      { method: 'DELETE' },
+      token
+    ),
+
   deleteCode: (token: string, id: string) =>
     requestJson<{ deleted: boolean }>(`/api/admin/codes/${id}`, { method: 'DELETE' }, token),
 
@@ -186,11 +261,11 @@ export const panelApi = {
     ),
 
   getPartners: (token: string) =>
-    requestJson<{ partners: PartnerApiKey[]; webhookLogs: WebhookDeliveryLog[] }>(
-      '/api/admin/partners',
-      {},
-      token
-    ),
+    requestJson<{
+      partners: PartnerApiKey[];
+      webhookLogs: WebhookDeliveryLog[];
+      transactions: PartnerWalletTransaction[];
+    }>('/api/admin/partners', {}, token),
 
   createPartner: (
     token: string,
@@ -200,6 +275,30 @@ export const panelApi = {
       partner: PartnerApiKey;
       plaintextCredentials: { apiKey: string; webhookSecret: string };
     }>('/api/admin/partners', { method: 'POST', body: JSON.stringify(payload) }, token),
+
+  updatePartner: (
+    token: string,
+    id: string,
+    payload: Partial<{
+      name: string;
+      webhookUrl: string;
+      mode: 'direct' | 'wallet';
+      active: boolean;
+      rotateKey: boolean;
+    }>
+  ) =>
+    requestJson<{ partner: PartnerApiKey; rotatedApiKey?: string }>(
+      `/api/admin/partners/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      token
+    ),
+
+  topupPartnerWallet: (token: string, id: string, amountXaf: number, note: string) =>
+    requestJson<{ partner: PartnerApiKey }>(
+      `/api/admin/partners/${id}/topup`,
+      { method: 'POST', body: JSON.stringify({ amountXaf, note }) },
+      token
+    ),
 
   deletePartner: (token: string, id: string) =>
     requestJson<{ deleted: boolean }>(`/api/admin/partners/${id}`, { method: 'DELETE' }, token),

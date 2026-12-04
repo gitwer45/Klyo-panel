@@ -12,8 +12,23 @@ const ANDROID_BASE_DIR = path.resolve(process.cwd(), 'android-client');
 
 const KIT_MANIFEST: Array<{ relPath: string; label: string; language: string }> = [
   {
+    relPath: 'settings.gradle.kts',
+    label: 'Configuration projet Gradle racine',
+    language: 'kotlin',
+  },
+  {
+    relPath: 'build.gradle.kts',
+    label: 'Plugins AGP & Kotlin Compose',
+    language: 'kotlin',
+  },
+  {
+    relPath: 'gradle.properties',
+    label: 'Propriétés Gradle & KLYO_PANEL_URL',
+    language: 'properties',
+  },
+  {
     relPath: 'app/build.gradle.kts',
-    label: 'Configuration Gradle (BuildConfig & SDK)',
+    label: 'Module App (BuildConfig & dépendances)',
     language: 'kotlin',
   },
   {
@@ -22,8 +37,13 @@ const KIT_MANIFEST: Array<{ relPath: string; label: string; language: string }> 
     language: 'xml',
   },
   {
+    relPath: 'app/src/main/res/values/strings.xml',
+    label: 'Ressources chaînes Android',
+    language: 'xml',
+  },
+  {
     relPath: 'app/src/main/java/com/klyo/vpn/api/KlyoPanelClient.kt',
-    label: 'Client API Panel (Bootstrap par Code & Heartbeat)',
+    label: 'Client API Panel (Bootstrap & Heartbeat)',
     language: 'kotlin',
   },
   {
@@ -33,12 +53,12 @@ const KIT_MANIFEST: Array<{ relPath: string; label: string; language: string }> 
   },
   {
     relPath: 'app/src/main/java/com/klyo/vpn/tunnel/KlyoVpnService.kt',
-    label: 'Service VpnService TUN + SSH JSch',
+    label: 'VpnService TUN + LocalSocks5Server + JSch',
     language: 'kotlin',
   },
   {
     relPath: 'app/src/main/java/com/klyo/vpn/ui/MainActivity.kt',
-    label: 'Interface Jetpack Compose (Saisie Code & Tunnel)',
+    label: 'Interface Jetpack Compose complète',
     language: 'kotlin',
   },
 ];

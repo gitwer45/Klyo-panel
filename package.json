@@ -8,6 +8,7 @@
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "tsx --test src/shared/vpnCore.test.ts server/cryptoUtils.test.ts server/rateLimit.test.ts server/store.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

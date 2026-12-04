@@ -28,6 +28,18 @@ export interface VpsNode {
   createdAt: string;
 }
 
+export interface NodeProbeReport {
+  nodeId: string;
+  targetHost: string;
+  tcp80Ok: boolean;
+  handshake101Ok: boolean;
+  tls443Ok: boolean;
+  latencyMs: number;
+  status: NodeHealthStatus;
+  diagnostic: string;
+  checkedAt: string;
+}
+
 export interface TunnelProfile {
   id: string;
   name: string;
@@ -115,6 +127,18 @@ export interface PartnerApiKey {
   walletBalanceXaf: number;
   requestsCount: number;
   active: boolean;
+  createdAt: string;
+}
+
+export interface PartnerWalletTransaction {
+  id: string;
+  partnerId: string;
+  partnerName: string;
+  type: 'credit' | 'debit';
+  amountXaf: number;
+  balanceAfterXaf: number;
+  reference: string;
+  note: string;
   createdAt: string;
 }
 

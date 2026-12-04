@@ -14,6 +14,7 @@ data class VpsNodeConfig(
     val id: String,
     val name: String,
     val country: String,
+    val city: String,
     val host: String,
     val httpPort: Int,
     val tlsPort: Int,
@@ -30,6 +31,14 @@ data class TunnelProfileConfig(
     val payloadTemplate: String
 )
 
+data class AppPolicyConfig(
+    val minSupportedVersion: String,
+    val latestVersion: String,
+    val apkDownloadUrl: String,
+    val forceUpdate: Boolean,
+    val announcement: String
+)
+
 data class BootstrapSession(
     val sessionToken: String,
     val planName: String,
@@ -37,10 +46,13 @@ data class BootstrapSession(
     val remainingSeconds: Long,
     val quotaBytes: Long,
     val usedBytes: Long,
+    val maxDevices: Int,
+    val boundDevicesCount: Int,
     val tunnelUsername: String,
     val ephemeralToken: String,
     val nodes: List<VpsNodeConfig>,
-    val profiles: List<TunnelProfileConfig>
+    val profiles: List<TunnelProfileConfig>,
+    val appPolicy: AppPolicyConfig
 )
 
 class KlyoPanelClient(
@@ -80,6 +92,7 @@ class KlyoPanelClient(
             val account = json.getJSONObject("tunnelAccount")
             val nodesArr = json.getJSONArray("nodes")
             val profilesArr = json.getJSONArray("profiles")
+            val policyObj = json.getJSONObject("appPolicy")
 
             val nodes = buildList {
                 for (i in 0 until nodesArr.length()) {
@@ -89,6 +102,7 @@ class KlyoPanelClient(
                             id = n.getString("id"),
                             name = n.getString("name"),
                             country = n.getString("country"),
+                            city = n.optString("city", ""),
                             host = n.getString("host"),
                             httpPort = n.getInt("httpPort"),
                             tlsPort = n.getInt("tlsPort"),
@@ -122,26 +136,40 @@ class KlyoPanelClient(
                 remainingSeconds = json.getLong("remainingSeconds"),
                 quotaBytes = json.getLong("quotaBytes"),
                 usedBytes = json.getLong("usedBytes"),
+                maxDevices = json.optInt("maxDevices", 1),
+                boundDevicesCount = json.optInt("boundDevicesCount", 1),
                 tunnelUsername = account.getString("username"),
                 ephemeralToken = account.getString("ephemeralToken"),
                 nodes = nodes,
-                profiles = profiles
+                profiles = profiles,
+                appPolicy = AppPolicyConfig(
+                    minSupportedVersion = policyObj.optString("minSupportedVersion", "1.0.0"),
+                    latestVersion = policyObj.optString("latestVersion", BuildConfig.VERSION_NAME),
+                    apkDownloadUrl = policyObj.optString("apkDownloadUrl", ""),
+                    forceUpdate = policyObj.optBoolean("forceUpdate", false),
+                    announcement = policyObj.optString("announcement", "")
+                )
             )
         }
     }
 
-    suspend fun sendHeartbeat(sessionToken: String, bytesUp: Long, bytesDown: Long): Boolean =
-        withContext(Dispatchers.IO) {
-            val body = JSONObject().apply {
-                put("session_token", sessionToken)
-                put("bytes_up", bytesUp)
-                put("bytes_down", bytesDown)
-            }
-            val req = Request.Builder()
-                .url("${baseUrl.trimEnd('/')}/api/client/session/heartbeat")
-                .post(body.toString().toRequestBody(jsonType))
-                .build()
-
-            http.newCall(req).execute().use { res -> res.isSuccessful }
+    suspend fun sendHeartbeat(
+        sessionToken: String,
+        tunnelId: String,
+        bytesUp: Long,
+        bytesDown: Long
+    ): Boolean = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("session_token", sessionToken)
+            put("tunnel_id", tunnelId)
+            put("bytes_up", bytesUp)
+            put("bytes_down", bytesDown)
         }
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/api/client/session/heartbeat")
+            .post(body.toString().toRequestBody(jsonType))
+            .build()
+
+        http.newCall(req).execute().use { res -> res.isSuccessful }
+    }
 }
